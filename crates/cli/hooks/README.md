@@ -72,7 +72,7 @@ enforced by a Rust unit test); a block is never emitted with the header alone.
 | `CORTEXMD_WAKEUP_PRESET` | `standard` | Wakeup preset fetched (or named in the fallback directive) at startup (`tiny` is always used after compaction). |
 | `CORTEXMD_WAKEUP_INJECT` | `1` | `0` → never call the server at SessionStart; emit the directive only. |
 | `CORTEXMD_HOOK_LATENCY` | `1` | `0` → do not append to `<state>/hook-latency.jsonl` (read by `cortexmd status`). |
-| `CORTEXMD_AGENT_CLIENT` | `Claude Code` | Client label in the diary agentName (`Codex` → `Codex (<host>)`). |
+| `CORTEXMD_AGENT_CLIENT` | `Claude Code` | Client label in the diary agentName (`Codex` → `Codex (<host>)`). A `--client=<label>` script argument takes precedence (shell-agnostic, used by the Codex hooks). |
 | `CORTEXMD_PROJECT` | — | Override the project slug linked by the diary/wakeup/PostToolUse hooks (`[[Projects/<slug>]]`). |
 | `DIARY_STOP_EVERY` | `5` | `diary_stop_hook.mjs` blocks on every Nth Stop of a session. |
 | `CLAUDE_PLUGIN_OPTION_SERVER_URL` | — | Set by the Claude Code plugin from its `server_url` user config; forwarded as `--server` on every `cortexmd` call. |

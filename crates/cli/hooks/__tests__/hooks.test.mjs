@@ -56,8 +56,8 @@ after(() => {
   try { rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
 });
 
-function run(hook, input, env = {}) {
-  const r = spawnSync(process.execPath, [join(HOOKS, hook)], {
+function run(hook, input, env = {}, args = []) {
+  const r = spawnSync(process.execPath, [join(HOOKS, hook), ...args], {
     input: typeof input === 'string' ? input : JSON.stringify(input),
     encoding: 'utf8',
     timeout: 15000,
@@ -380,6 +380,10 @@ describe('(e) wakeup_directive_hook', () => {
     assert.ok(c.includes('preset="full"'));
     assert.ok(/agentName="Codex \(/.test(c), c);
   });
+  test('--client=<label> argument wins over CORTEXMD_AGENT_CLIENT (shell-agnostic form)', () => {
+    const c = ctx(run('wakeup_directive_hook.mjs', { cwd: repoRoot, source: 'clear' }, { ...DIRECTIVE, CORTEXMD_AGENT_CLIENT: 'Cursor' }, ['--client=Codex']));
+    assert.ok(/agentName="Codex \(/.test(c), c);
+  });
 });
 
 describe('(f) diary_stop_hook', () => {
@@ -519,6 +523,13 @@ describe('(h) code_nav_hint_hook', () => {
     const compact = ctx(run('code_nav_hint_hook.mjs', { cwd: repoRoot, source: 'compact' }));
     assert.ok(compact.includes('indexed as `fixture-repo`') && !compact.includes('\n'), compact);
     assert.deepEqual(run('code_nav_hint_hook.mjs', { cwd: repoRoot, source: 'resume' }), {});
+  });
+  test('cached repo list without this repo → re-checks live instead of saying "indexing…"', () => {
+    const cache = join(stateHome, 'cortexmd', 'repo-list-cache.json');
+    mkdirSync(dirname(cache), { recursive: true });
+    writeFileSync(cache, JSON.stringify({ repos: [] }));
+    const c = ctx(run('code_nav_hint_hook.mjs', { cwd: repoRoot, source: 'startup' }));
+    assert.ok(c.startsWith('cortexmd: this repo is indexed as `fixture-repo`'), c);
   });
   test('non-code dir → {}', () => {
     const d = join(tmp, 'docs-only');

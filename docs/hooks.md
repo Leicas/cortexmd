@@ -116,7 +116,7 @@ each), even when the server is down. Hooks run by the **plugin** write under
 | `CORTEXMD_WAKEUP_DISABLE` | — | Disable the SessionStart wakeup hook entirely. |
 | `CORTEXMD_WAKEUP_INJECT` | `1` | `0` → never call the server at SessionStart; emit the "call `memory_wakeup` once" directive instead. |
 | `CORTEXMD_HOOK_LATENCY` | `1` | `0` → do not append to `hook-latency.jsonl` (see *Hook latency* below). |
-| `CORTEXMD_AGENT_CLIENT` | `Claude Code` | Client label in the diary agentName (`Codex (<host>)` for Codex). |
+| `CORTEXMD_AGENT_CLIENT` | `Claude Code` | Client label in the diary agentName (`Codex (<host>)` for Codex). A `--client=<label>` script argument takes precedence and works on any shell. |
 | `CORTEXMD_PROJECT` | — | Override the project slug the diary/wakeup hooks link (`[[Projects/<slug>]]`); default = git repo root basename of the event `cwd`. |
 | `DIARY_STOP_EVERY` | `5` | Diary Stop hook fires every Nth stop attempt of the session. |
 | `CLAUDE_PLUGIN_OPTION_SERVER_URL` | — | Server URL relayed by the Claude Code plugin (`userConfig.server_url`); forwarded as `--server` to every `cortexmd` call. |
@@ -318,9 +318,9 @@ See [docs/integrations.md](integrations.md).
 `cortexmd init --client codex` merges `[mcp_servers.cortexmd]` (the
 `cortexmd mcp` stdio bridge) into `~/.codex/config.toml`, installs the
 `templates/codex/AGENTS.md` block between `<!-- cortexmd:start/end -->` markers
-in `~/.codex/AGENTS.md`, and — except on Windows, where Codex has no hooks —
-drops the `.mjs` scripts in `~/.codex/hooks/cortexmd/` and wires
-`~/.codex/hooks.json` with `CORTEXMD_AGENT_CLIENT=Codex`.
+in `~/.codex/AGENTS.md`, drops the `.mjs` scripts in `~/.codex/hooks/cortexmd/` and
+wires `~/.codex/hooks.json` (Windows included) with `node "<script>" --client=Codex`, so
+the diary agentName is `Codex (<hostname>)`.
 Step-by-step: [docs/integrations.md](integrations.md#openai-codex-cli--ide-extension).
 
 ## Any MCP client (generic fallback)

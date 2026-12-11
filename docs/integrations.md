@@ -43,9 +43,9 @@ scripts (Claude Code, and Codex on macOS/Linux).
 
 1. `cortexmd init --client codex --server https://your-server` (`--server` only needed
    the first time) — merges `[mcp_servers.cortexmd]` (stdio bridge `cortexmd mcp`, lean
-   `enabled_tools`) into `~/.codex/config.toml`, writes the AGENTS.md block, and on
-   macOS/Linux installs the hooks (`~/.codex/hooks.json`, `[features] hooks = true`). On
-   Windows hooks are skipped (Codex has none there).
+   `enabled_tools`) into `~/.codex/config.toml`, writes the AGENTS.md block, and installs
+   the hooks (`~/.codex/hooks.json`, `[features] hooks = true`) on every OS, Windows
+   included. Codex asks you to trust new or changed hooks (`/hooks`) on the next start.
 2. Restart Codex.
 
 **Cursor** — 2 steps (+ optional hooks):
@@ -136,8 +136,10 @@ server.
 - **Where**: `~/.codex/AGENTS.md`, `~/.codex/config.toml`, `~/.codex/hooks.json` +
   scripts in `~/.codex/hooks/cortexmd/` (`init` writes absolute paths; the template file
   points at `~/.claude/hooks/cortexmd/`).
-- **Diary name**: `Codex (<hostname>)` — the hook commands set `CORTEXMD_AGENT_CLIENT=Codex`.
-- **Limits**: hooks are behind a feature flag, **not available on Windows**, and have no
+- **Diary name**: `Codex (<hostname>)` — the hook commands pass `--client=Codex` (a script
+  argument, so the same command works under cmd.exe/PowerShell; it replaces the older
+  POSIX-only `CORTEXMD_AGENT_CLIENT=Codex node …` prefix, which re-`init` swaps out).
+- **Limits**: hooks must be trusted in Codex (`/hooks`) before they run, and have no
   PreCompact; `notify` is a post-turn notification, not a hook. Verify the shell-tool
   matcher name (`Bash` vs `shell`) on your build; `init` writes `^Bash$` and omits the
   template's `additionalContextLimit`. `enabled_tools` hides everything else from Codex —

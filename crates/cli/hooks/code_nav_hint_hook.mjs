@@ -174,7 +174,21 @@ async function main() {
     logError('code-nav-hint:repoList', err);
   }
 
-  const slug = registeredSlug(payload, cwd);
+  let slug = registeredSlug(payload, cwd);
+  if (!slug && payload) {
+    // The list may be a cached copy taken before this repo's (background)
+    // index finished; re-check live once before reporting it unindexed, or
+    // the hint says "indexing…" for the whole cache TTL.
+    try {
+      const fresh = await codeRepoList({ maxAgeMs: 0 });
+      if (fresh) {
+        payload = fresh;
+        slug = registeredSlug(payload, cwd);
+      }
+    } catch (err) {
+      logError('code-nav-hint:repoListFresh', err);
+    }
+  }
   if (slug) {
     return emit(source === 'compact' ? CONTEXT_INDEXED_COMPACT(slug) : CONTEXT_INDEXED(slug));
   }

@@ -513,9 +513,12 @@ fn print_summary(label: &str, report: &clients::Report, next: &str) {
 // ── Codex / Cursor / Gemini CLI ───────────────────────────────────────────
 
 /// Codex hooks (`~/.codex/hooks.json`): same scripts, Codex diary name.
+/// The client label is passed as `--client=Codex` rather than an env-var
+/// prefix so the command runs unchanged under cmd.exe / PowerShell (Codex runs
+/// hooks on Windows too).
 fn codex_hooks(codex_home: &Path) -> Vec<ResolvedHook> {
     let dir = codex_home.join(HOOK_SCRIPT_SUBDIR);
-    let script = |name: &str| format!("CORTEXMD_AGENT_CLIENT=Codex {}", node_command_for(&dir.join(name)));
+    let script = |name: &str| format!("{} --client=Codex", node_command_for(&dir.join(name)));
     let h = |event, matcher, command: String, timeout, run_async| ResolvedHook {
         event,
         matcher,
@@ -537,13 +540,12 @@ fn codex_hooks(codex_home: &Path) -> Vec<ResolvedHook> {
 fn install_codex(args: &InitArgs, base: Option<&str>) -> Result<()> {
     let home = clients::home_dir()?;
     let codex_home = clients::codex_home(&home);
-    let hooks_supported = !cfg!(windows);
     let mut report = clients::Report::default();
 
     if args.no_mcp {
         report.done.push("MCP registration skipped (--no-mcp)".into());
     } else {
-        merge_report(&mut report, clients::register_codex(&codex_home, base, hooks_supported)?);
+        merge_report(&mut report, clients::register_codex(&codex_home, base, true)?);
     }
 
     let block = clients::instruction_block("Codex", "codex", &crate::wakeup::machine_id());
@@ -552,28 +554,22 @@ fn install_codex(args: &InitArgs, base: Option<&str>) -> Result<()> {
         None => report.done.push(format!("{} already has the cortexmd block", codex_home.join("AGENTS.md").display())),
     }
 
-    if hooks_supported {
-        install_hook_scripts(&codex_home, args.verbose)?;
-        let hooks = codex_hooks(&codex_home);
-        let path = codex_home.join("hooks.json");
-        match patch_settings_json(&path, &hooks, patch_mode(args), args.verbose)? {
-            PatchResult::Patched => report.done.push(format!("wired {} hooks in {}", hooks.len(), path.display())),
-            PatchResult::AlreadyPresent => report.done.push(format!("{} already has the cortexmd hooks", path.display())),
-            PatchResult::Declined | PatchResult::Skipped => {
-                print_manual_hook_instructions(&path, &hooks);
-                report.warnings.push(format!("hooks not wired in {} (declined)", path.display()));
-            }
+    install_hook_scripts(&codex_home, args.verbose)?;
+    let hooks = codex_hooks(&codex_home);
+    let path = codex_home.join("hooks.json");
+    match patch_settings_json(&path, &hooks, patch_mode(args), args.verbose)? {
+        PatchResult::Patched => report.done.push(format!("wired {} hooks in {}", hooks.len(), path.display())),
+        PatchResult::AlreadyPresent => report.done.push(format!("{} already has the cortexmd hooks", path.display())),
+        PatchResult::Declined | PatchResult::Skipped => {
+            print_manual_hook_instructions(&path, &hooks);
+            report.warnings.push(format!("hooks not wired in {} (declined)", path.display()));
         }
-    } else {
-        report.done.push(
-            "hooks skipped: Codex does not run hooks on Windows — AGENTS.md carries the protocol (wakeup, diary) instead".into(),
-        );
     }
 
     if !args.no_mcp && base.is_none() {
         report.manual = Some(no_creds_step("cortexmd init --client codex"));
     }
-    prereq_warnings(&mut report, hooks_supported);
+    prereq_warnings(&mut report, true);
     print_summary("Codex", &report, "restart Codex; `/mcp` inside Codex should list cortexmd");
     Ok(())
 }
@@ -1189,10 +1185,24 @@ fn hook_state(root: &Value, spec: &ResolvedHook) -> HookState {
     });
     if exact {
         HookState::Present
-    } else if command_present_anywhere(root, &spec.command) {
+    } else if command_present_anywhere(root, &spec.command)
+        || superseded_forms(&spec.command).iter().any(|c| command_present_anywhere(root, c))
+    {
         HookState::Stale
     } else {
         HookState::Missing
+    }
+}
+
+/// Earlier spellings of a `node "<script>" --client=<label>` command: the bare
+/// script (no label) and the POSIX-only `CORTEXMD_AGENT_CLIENT=<label> node …`
+/// prefix form. Found on re-`init`, they are replaced instead of duplicated.
+fn superseded_forms(command: &str) -> Vec<String> {
+    match command.rsplit_once(" --client=") {
+        Some((base, label)) if !label.is_empty() && !label.contains(' ') => {
+            vec![base.to_string(), format!("CORTEXMD_AGENT_CLIENT={} {}", label, base)]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -1296,11 +1306,12 @@ fn patch_settings_json(
         .filter(|(_, st)| *st != HookState::Present)
         .map(|(spec, _)| *spec)
         .collect();
-    let stale: Vec<&str> = states
+    let stale_owned: Vec<String> = states
         .iter()
         .filter(|(_, st)| *st == HookState::Stale)
-        .map(|(spec, _)| spec.command.as_str())
+        .flat_map(|(spec, _)| std::iter::once(spec.command.clone()).chain(superseded_forms(&spec.command)))
         .collect();
+    let stale: Vec<&str> = stale_owned.iter().map(String::as_str).collect();
     let has_legacy = legacy_hooks_present(&root);
     if missing.is_empty() && !has_legacy {
         return Ok(PatchResult::AlreadyPresent);
@@ -1729,7 +1740,11 @@ mod tests {
         install_hook_scripts(&codex, 0).unwrap();
         let hooks = codex_hooks(&codex);
         assert_eq!(hooks.len(), 6);
-        assert!(hooks.iter().filter(|h| h.command.contains(".mjs")).all(|h| h.command.starts_with("CORTEXMD_AGENT_CLIENT=Codex node ")));
+        assert!(hooks
+            .iter()
+            .filter(|h| h.command.contains(".mjs"))
+            .all(|h| h.command.starts_with("node ") && h.command.ends_with(" --client=Codex")));
+        assert!(hooks.iter().all(|h| !h.command.contains("CORTEXMD_AGENT_CLIENT=")), "no POSIX env prefix");
         assert!(hooks.iter().all(|h| h.event != "PreCompact"), "Codex has no PreCompact");
         let path = codex.join("hooks.json");
         fs::write(&path, r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo mine"}]}]}}"#).unwrap();
@@ -1741,6 +1756,24 @@ mod tests {
             assert_eq!(occurrences(&root, &h.command).len(), 1, "{}", h.command);
         }
         assert!(codex.join(HOOK_SCRIPT_SUBDIR).join("wakeup_directive_hook.mjs").exists());
+    }
+
+    #[test]
+    fn codex_reinit_replaces_posix_env_prefix_hooks() {
+        let s = Scratch::new("codexupgrade");
+        let codex = s.0.join(".codex");
+        let hooks = codex_hooks(&codex);
+        let stop = hooks.iter().find(|h| h.event == "Stop").unwrap();
+        let old = superseded_forms(&stop.command)[1].clone();
+        assert!(old.starts_with("CORTEXMD_AGENT_CLIENT=Codex node "), "{old}");
+        let path = codex.join("hooks.json");
+        fs::create_dir_all(&codex).unwrap();
+        let seed = serde_json::json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":old,"timeout":8}]}]}});
+        fs::write(&path, seed.to_string()).unwrap();
+        assert_eq!(patch_settings_json(&path, &hooks, PatchMode::Auto, 0).unwrap(), PatchResult::Patched);
+        let root = read_settings_root(&path).unwrap();
+        assert!(occurrences(&root, &old).is_empty(), "old POSIX form must be stripped");
+        assert_eq!(occurrences(&root, &stop.command).len(), 1);
     }
 
     #[test]

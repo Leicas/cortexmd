@@ -125,6 +125,39 @@ pub fn wire_size_verdict(len: usize) -> WireSize {
     }
 }
 
+/// Default code-index slug for a checkout: its directory name, except for a
+/// linked git worktree (`.git` is a file `gitdir: <main>/.git/worktrees/<id>`),
+/// which takes the main checkout's directory name. Worktree tools (Orca, Claude
+/// Code, Codex) give worktrees throwaway names; the server keys repos by first
+/// commit with last-write-wins slugs, so without this the repo's slug flips to
+/// whichever worktree indexed last.
+fn default_slug(repo_path: &std::path::Path) -> String {
+    worktree_main_name(repo_path)
+        .or_else(|| repo_path.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "repo".to_string())
+}
+
+fn worktree_main_name(repo_path: &std::path::Path) -> Option<String> {
+    let dot_git = repo_path.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = text.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
+    let gitdir = std::path::PathBuf::from(gitdir);
+    // <main>/.git/worktrees/<id> → <main>
+    let worktrees = gitdir.parent()?;
+    if worktrees.file_name()? != "worktrees" {
+        return None;
+    }
+    let common = worktrees.parent()?;
+    if common.file_name()? != ".git" {
+        return None;
+    }
+    let name = common.parent()?.file_name()?.to_string_lossy().into_owned();
+    (!name.is_empty()).then_some(name)
+}
+
 fn run_index(args: IndexArgs) -> Result<()> {
     let repo_path_arg = args
         .repo_path
@@ -137,12 +170,7 @@ fn run_index(args: IndexArgs) -> Result<()> {
     let slug = args
         .slug
         .clone()
-        .unwrap_or_else(|| {
-            repo_path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "repo".to_string())
-        })
+        .unwrap_or_else(|| default_slug(&repo_path))
         .trim()
         .to_string();
 
@@ -403,5 +431,24 @@ mod tests {
         // 6.61 MB equivalent is fine.
         assert_eq!(wire_size_verdict(12_766_498), WireSize::Refuse);
         assert_eq!(wire_size_verdict(6_930_000), WireSize::Ok);
+    }
+
+    #[test]
+    fn default_slug_uses_main_checkout_name_for_linked_worktrees() {
+        let base = std::env::temp_dir().join(format!("cortexmd-slug-{}", std::process::id()));
+        let wt = base.join("porbeagle");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: D:/dev/cortexmd/.git/worktrees/50940-abc\n").unwrap();
+        assert_eq!(default_slug(&wt), "cortexmd");
+
+        // A submodule-style gitdir is not a worktree: keep the directory name.
+        std::fs::write(wt.join(".git"), "gitdir: ../.git/modules/porbeagle\n").unwrap();
+        assert_eq!(default_slug(&wt), "porbeagle");
+
+        // A regular checkout (.git directory) keeps its directory name.
+        let plain = base.join("plain-repo");
+        std::fs::create_dir_all(plain.join(".git")).unwrap();
+        assert_eq!(default_slug(&plain), "plain-repo");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

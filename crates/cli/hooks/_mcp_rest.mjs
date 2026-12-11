@@ -29,6 +29,7 @@
 //   CORTEXMD_MEMORY_DISABLE   if "1"/"true", suppress memory injection blocks.
 //   CORTEXMD_AGENT_CLIENT     client label in the diary agentName
 //                             ("Codex" → "Codex (<host>)"; default "Claude Code").
+//                             A `--client=<label>` script argument wins over it.
 //   CLAUDE_PLUGIN_OPTION_SERVER_URL
 //                             server URL forwarded by the Claude Code plugin's
 //                             userConfig; passed as `--server` to every call.
@@ -93,11 +94,21 @@ export function machineId() {
 
 // Machine-scoped diary agent name: `<client> (<hostname>)`, so each machine
 // gets its own directory under `Ops/Agent Diaries/`. The client label defaults
-// to `Claude Code`; CORTEXMD_AGENT_CLIENT overrides it when the same hook
-// scripts run under another client (Codex, Cursor…). Falls back to the bare
-// client label if the hostname is unavailable.
+// to `Claude Code`; a `--client=<label>` argument or CORTEXMD_AGENT_CLIENT
+// overrides it when the same hook scripts run under another client (Codex,
+// Cursor…). The argument form exists because an env-var prefix
+// (`VAR=x node …`) is POSIX-only and fails when the client runs hook commands
+// through cmd.exe or PowerShell on Windows. Falls back to the bare client label
+// if the hostname is unavailable.
+export function agentClient(argv = process.argv) {
+  const arg = argv.find((a) => typeof a === 'string' && a.startsWith('--client='));
+  const fromArg = arg ? arg.slice('--client='.length).trim() : '';
+  if (fromArg) return fromArg;
+  return (process.env.CORTEXMD_AGENT_CLIENT ?? 'Claude Code').trim() || 'Claude Code';
+}
+
 export function diaryAgentName() {
-  const client = (process.env.CORTEXMD_AGENT_CLIENT ?? 'Claude Code').trim() || 'Claude Code';
+  const client = agentClient();
   const host = machineId();
   return host ? `${client} (${host})` : client;
 }

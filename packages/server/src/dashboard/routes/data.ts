@@ -7,7 +7,7 @@ import type { Router, Request, Response } from 'express';
 import { listAgents as listAgentDefs, listTeams, listSkills } from '../../lib/agents.js';
 import { readAgentDiary } from '../../lib/journal.js';
 import { getDreamHistory, getLlmStatus } from '../model/state.js';
-import { getGraphSnapshot } from '../../lib/graph.js';
+import { getGraphSnapshot, searchGraphNodes, getGraphNeighborhood } from '../../lib/graph.js';
 import { readNote } from '../../lib/vault.js';
 import { parseFrontmatter } from '../../lib/frontmatter.js';
 import { extractWikilinks } from '../../lib/markdown.js';
@@ -124,13 +124,14 @@ export function registerDataRoutes(router: Router): void {
     }
   });
 
-  // Full vault link graph (node + edge set) for the Graph canvas tab. One-shot
+  // Vault link graph (node + edge set) for the Graph canvas tab. One-shot
   // fetch on tab open — NOT pushed over SSE (a full graph is too large to send
-  // every 2s). `limit` caps the rendered subgraph to the most-connected nodes.
+  // every 2s). `limit` caps the rendered subgraph to the most-connected notes;
+  // unlinked notes are left out unless `orphans=1`.
   router.get('/dashboard/api/graph', async (req: Request, res: Response) => {
     try {
-      // limit<=0 (or "all") → render the whole graph, no cap. Positive values
-      // keep a sane floor; no hard ceiling so a large vault can be shown in full.
+      // limit<=0 (or "all") → every linked note, no cap. Positive values keep
+      // a sane floor; no hard ceiling so a large vault can be shown in full.
       const rawStr = String(req.query.limit ?? '800');
       const raw = parseInt(rawStr, 10);
       let limit: number;
@@ -141,8 +142,41 @@ export function registerDataRoutes(router: Router): void {
       } else {
         limit = 800;
       }
-      const snapshot = await getGraphSnapshot(limit);
+      const includeOrphans = req.query.orphans === '1';
+      const snapshot = await getGraphSnapshot(limit, { includeOrphans });
       res.json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  });
+
+  // Find a note by name/path across the WHOLE graph — including notes the
+  // canvas is not drawing. Powers the Graph tab's search box.
+  router.get('/dashboard/api/graph/search', async (req: Request, res: Response) => {
+    try {
+      const q = String(req.query.q ?? '').slice(0, 200);
+      const raw = parseInt(String(req.query.limit ?? '12'), 10);
+      const limit = Number.isFinite(raw) ? Math.min(Math.max(raw, 1), 50) : 12;
+      res.json({ results: await searchGraphNodes(q, limit) });
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  });
+
+  // A note + its direct neighbours, merged into the canvas when a search hit
+  // is not on screen or a node is expanded. `id` is only a key into the
+  // in-memory graph (never a filesystem path).
+  router.get('/dashboard/api/graph/neighborhood', async (req: Request, res: Response) => {
+    try {
+      const id = String(req.query.id ?? '');
+      const raw = parseInt(String(req.query.limit ?? '60'), 10);
+      const limit = Number.isFinite(raw) ? Math.min(Math.max(raw, 0), 2000) : 60;
+      const hood = await getGraphNeighborhood(id, limit);
+      if (!hood) {
+        res.status(404).json({ error: 'Note not in graph' });
+        return;
+      }
+      res.json(hood);
     } catch (err) {
       res.status(500).json({ error: String(err) });
     }

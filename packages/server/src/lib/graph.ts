@@ -340,73 +340,250 @@ export interface GraphSnapshotNode {
   deg: number;
   inDeg: number;
   outDeg: number;
+  /** Distinct neighbours in the WHOLE vault graph (in ∪ out, self excluded).
+   *  The canvas compares it with the neighbours it actually shows to flag
+   *  nodes that can be expanded. */
+  nb: number;
 }
 
 export interface GraphSnapshot {
   nodes: GraphSnapshotNode[];
-  edges: Array<{ source: string; target: string }>;
+  /** Index pairs into `nodes` ([source, target]) — paths are long, so indices
+   *  keep the payload a fraction of the id-pair form. */
+  edges: Array<[number, number]>;
   totalNodes: number;
   totalEdges: number;
+  /** Notes with at least one link (in or out). */
+  linkedNodes: number;
+  /** Notes with no link at all — left out unless `includeOrphans`. */
+  orphanNodes: number;
   truncated: boolean;
+}
+
+export interface GraphSnapshotOptions {
+  /** Include notes without any link. Default false: they carry no graph
+   *  information and only form a halo around the layout. */
+  includeOrphans?: boolean;
+}
+
+export interface GraphSearchHit {
+  id: string;
+  label: string;
+  group: string;
+  deg: number;
+}
+
+export interface GraphNeighborhood {
+  nodes: GraphSnapshotNode[];
+  /** Every link touching a returned node, as id pairs. The other end may be a
+   *  node the client already shows, so the client keeps what it can draw. */
+  edges: Array<{ source: string; target: string }>;
+  /** Distinct neighbours of the focus node in the whole graph. */
+  totalNeighbors: number;
+  truncated: boolean;
+}
+
+type LinkGraph = Map<string, Set<string>>;
+type ReverseGraph = Map<string, string[]>;
+
+const labelOf = (id: string): string => id.replace(/\.md$/, '').split('/').pop() || id;
+
+function uniqueNeighbors(graph: LinkGraph, reverse: ReverseGraph, id: string): Set<string> {
+  const out = new Set<string>(graph.get(id) ?? []);
+  for (const s of reverse.get(id) ?? []) out.add(s);
+  out.delete(id);
+  return out;
+}
+
+function snapshotNode(graph: LinkGraph, reverse: ReverseGraph, id: string): GraphSnapshotNode {
+  const outDeg = graph.get(id)?.size ?? 0;
+  const inDeg = reverse.get(id)?.length ?? 0;
+  return {
+    id,
+    label: labelOf(id),
+    group: classifyPath(id),
+    deg: inDeg + outDeg,
+    inDeg,
+    outDeg,
+    nb: uniqueNeighbors(graph, reverse, id).size,
+  };
+}
+
+/**
+ * Pure snapshot builder (exported for tests). Picks the `limit` most-connected
+ * notes — hubs first, so the picture is meaningful at any size — and the links
+ * among them. `limit <= 0` means no cap. Unlinked notes are left out unless
+ * asked for; the totals stay honest either way.
+ */
+export function snapshotFromGraph(
+  graph: LinkGraph,
+  reverse: ReverseGraph,
+  limit = 800,
+  opts: GraphSnapshotOptions = {},
+): GraphSnapshot {
+  const degOf = (n: string): number => (graph.get(n)?.size ?? 0) + (reverse.get(n)?.length ?? 0);
+
+  let totalEdges = 0;
+  for (const targets of graph.values()) totalEdges += targets.size;
+
+  const allNodes = [...graph.keys()];
+  const totalNodes = allNodes.length;
+  const linked = allNodes.filter((n) => degOf(n) > 0);
+  const linkedNodes = linked.length;
+  const orphanNodes = totalNodes - linkedNodes;
+
+  // Hubs first. The sort is stable, so equal degrees keep vault order.
+  const candidates = (opts.includeOrphans ? allNodes : linked)
+    .map((id) => ({ id, d: degOf(id) }))
+    .sort((a, b) => b.d - a.d);
+  const noLimit = !Number.isFinite(limit) || limit <= 0;
+  const selected = noLimit ? candidates : candidates.slice(0, limit);
+  const truncated = selected.length < candidates.length;
+
+  const indexOf = new Map<string, number>();
+  const nodes: GraphSnapshotNode[] = selected.map(({ id }, i) => {
+    indexOf.set(id, i);
+    return snapshotNode(graph, reverse, id);
+  });
+
+  const edges: Array<[number, number]> = [];
+  for (const [id, si] of indexOf) {
+    for (const t of graph.get(id) ?? []) {
+      const ti = indexOf.get(t);
+      if (ti !== undefined && ti !== si) edges.push([si, ti]);
+    }
+  }
+
+  return { nodes, edges, totalNodes, totalEdges, linkedNodes, orphanNodes, truncated };
+}
+
+/** Lower-case, strip diacritics, and treat path/slug separators as spaces. */
+function normalizeForSearch(s: string): string {
+  return s
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+    .replace(/[\s\-_/.]+/g, ' ')
+    .trim();
+}
+
+/**
+ * Pure note finder over EVERY node of the link graph (exported for tests), so
+ * the canvas can locate a note it is not currently drawing. Matches the note
+ * name first, then the path; ties go to the better-connected note.
+ */
+export function searchGraph(
+  graph: LinkGraph,
+  reverse: ReverseGraph,
+  query: string,
+  limit = 12,
+): GraphSearchHit[] {
+  const q = normalizeForSearch(query.replace(/\.md$/i, ''));
+  if (!q) return [];
+  const tokens = q.split(' ');
+  const hits: Array<{ id: string; score: number; deg: number; len: number }> = [];
+
+  for (const id of graph.keys()) {
+    const path = normalizeForSearch(id.replace(/\.md$/i, ''));
+    const label = normalizeForSearch(labelOf(id));
+    let score = 0;
+    if (path === q) score = 1000;
+    else if (label === q) score = 900;
+    else if (label.startsWith(q)) score = 700;
+    else if (label.includes(' ' + q)) score = 600;
+    else if (label.includes(q)) score = 500;
+    else if (tokens.every((t) => label.includes(t))) score = 400;
+    else if (path.includes(q)) score = 300;
+    else if (tokens.every((t) => path.includes(t))) score = 200;
+    if (score === 0) continue;
+    hits.push({
+      id,
+      score,
+      deg: (graph.get(id)?.size ?? 0) + (reverse.get(id)?.length ?? 0),
+      len: label.length,
+    });
+  }
+
+  hits.sort((a, b) => b.score - a.score || b.deg - a.deg || a.len - b.len || a.id.localeCompare(b.id));
+  return hits.slice(0, Math.max(1, limit)).map((h) => ({
+    id: h.id,
+    label: labelOf(h.id),
+    group: classifyPath(h.id),
+    deg: h.deg,
+  }));
+}
+
+/** Upper bound on links returned by one neighbourhood call. */
+const NEIGHBORHOOD_MAX_EDGES = 6000;
+
+/**
+ * Pure neighbourhood builder (exported for tests): a note plus its
+ * best-connected direct neighbours (at most `limit`), with the links touching
+ * them. Returns null when the note is not in the graph.
+ */
+export function neighborhoodFromGraph(
+  graph: LinkGraph,
+  reverse: ReverseGraph,
+  id: string,
+  limit = 60,
+): GraphNeighborhood | null {
+  if (!graph.has(id)) return null;
+  const degOf = (n: string): number => (graph.get(n)?.size ?? 0) + (reverse.get(n)?.length ?? 0);
+
+  const all = [...uniqueNeighbors(graph, reverse, id)].filter((n) => graph.has(n));
+  const cap = Math.max(0, limit);
+  const kept = all
+    .map((n) => ({ n, d: degOf(n) }))
+    .sort((a, b) => b.d - a.d)
+    .slice(0, cap)
+    .map((x) => x.n);
+
+  const ids = [id, ...kept];
+  const nodes = ids.map((n) => snapshotNode(graph, reverse, n));
+
+  // Focus node first, so its own links survive the cap.
+  const edges: Array<{ source: string; target: string }> = [];
+  const seen = new Set<string>();
+  const push = (source: string, target: string): void => {
+    if (source === target || edges.length >= NEIGHBORHOOD_MAX_EDGES) return;
+    const key = source + '\n' + target;
+    if (seen.has(key)) return;
+    seen.add(key);
+    edges.push({ source, target });
+  };
+  for (const n of ids) {
+    for (const t of graph.get(n) ?? []) push(n, t);
+    for (const s of reverse.get(n) ?? []) push(s, n);
+  }
+
+  return { nodes, edges, totalNeighbors: all.length, truncated: kept.length < all.length };
+}
+
+async function ensureGraph(): Promise<{ graph: LinkGraph; reverse: ReverseGraph }> {
+  if (!cachedGraph || !cachedReverseGraph) await buildAndCacheGraph();
+  return { graph: cachedGraph!, reverse: cachedReverseGraph! };
 }
 
 /**
  * Serialize the cached link graph into a node+edge set for the dashboard graph
  * canvas. Builds the cache on first call (reuses the startup-built cache after
- * that). When the vault has more notes than `limit`, returns the `limit`
- * most-connected nodes (by total degree) and only the edges among them, with
- * `truncated=true` and honest totals — so the canvas stays fast without a
- * Barnes-Hut optimization and nothing is silently dropped.
+ * that). See {@link snapshotFromGraph} for the selection rules.
  */
-export async function getGraphSnapshot(limit = 800): Promise<GraphSnapshot> {
-  if (!cachedGraph) await buildAndCacheGraph();
-  const graph = cachedGraph!;
+export async function getGraphSnapshot(limit = 800, opts: GraphSnapshotOptions = {}): Promise<GraphSnapshot> {
+  const { graph, reverse } = await ensureGraph();
+  return snapshotFromGraph(graph, reverse, limit, opts);
+}
 
-  const inDeg = new Map<string, number>();
-  const outDeg = new Map<string, number>();
-  for (const node of graph.keys()) {
-    inDeg.set(node, 0);
-    outDeg.set(node, 0);
-  }
-  let totalEdges = 0;
-  for (const [source, targets] of graph) {
-    outDeg.set(source, targets.size);
-    for (const t of targets) {
-      inDeg.set(t, (inDeg.get(t) ?? 0) + 1);
-      totalEdges++;
-    }
-  }
+/** Find notes by name or path across the whole vault graph. */
+export async function searchGraphNodes(query: string, limit = 12): Promise<GraphSearchHit[]> {
+  const { graph, reverse } = await ensureGraph();
+  return searchGraph(graph, reverse, query, limit);
+}
 
-  const allNodes = [...graph.keys()];
-  const totalNodes = allNodes.length;
-  const degOf = (n: string): number => (inDeg.get(n) ?? 0) + (outDeg.get(n) ?? 0);
-
-  // limit <= 0 (or non-finite) means "no cap — return every node".
-  const noLimit = !Number.isFinite(limit) || limit <= 0;
-  const truncated = !noLimit && totalNodes > limit;
-  const selected = truncated
-    ? [...allNodes].sort((a, b) => degOf(b) - degOf(a)).slice(0, limit)
-    : allNodes;
-  const keep = new Set(selected);
-
-  const nodes: GraphSnapshotNode[] = selected.map((id) => ({
-    id,
-    label: id.replace(/\.md$/, '').split('/').pop() || id,
-    group: classifyPath(id),
-    deg: degOf(id),
-    inDeg: inDeg.get(id) ?? 0,
-    outDeg: outDeg.get(id) ?? 0,
-  }));
-
-  const edges: Array<{ source: string; target: string }> = [];
-  for (const [source, targets] of graph) {
-    if (!keep.has(source)) continue;
-    for (const t of targets) {
-      if (keep.has(t)) edges.push({ source, target: t });
-    }
-  }
-
-  return { nodes, edges, totalNodes, totalEdges, truncated };
+/** A note and its direct neighbours, for revealing/expanding it on the canvas. */
+export async function getGraphNeighborhood(id: string, limit = 60): Promise<GraphNeighborhood | null> {
+  const { graph, reverse } = await ensureGraph();
+  return neighborhoodFromGraph(graph, reverse, id, limit);
 }
 
 /**

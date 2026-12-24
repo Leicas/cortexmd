@@ -34,8 +34,10 @@ describe('dashboard Context panel', () => {
     recordToolsListed(STANDARD_TOOLS, NOW - 40 * DAY);
     recordToolUse('notes_get', { outChars: 4000 }, NOW - DAY);
     recordToolUse('notes_get', { outChars: 2000 }, NOW);
+    recordToolUse('code_sync_pull', { outChars: 500_000 }, NOW); // the CLI's own traffic
     const c = buildContextPayload({ notes_get: { count: 2, lastCalled: NOW }, code_call_chain: { count: 1, lastCalled: NOW - 90 * DAY } }, NOW)!;
     expect(c.tools.notes_get).toEqual({ calls: 2, invoked: 0, tokens: 1500 });
+    expect(c.tools.code_sync_pull).toBeUndefined();
     expect(c.since).toBe('2026-12-19');
     expect(c.dropped).toContain('code_call_chain');
     expect(c.listed).not.toContain('code_call_chain');

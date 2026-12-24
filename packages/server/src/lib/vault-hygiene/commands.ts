@@ -15,10 +15,12 @@ import {
   isMachineSource,
   projectSlug,
 } from './patterns.js';
-import { noteLike, noteTags, noteTitle, type HygieneNote, type VaultModel } from './model.js';
+import { noteLike, noteTags, noteTitle, normaliseDates, parseNote, renderNote, type HygieneNote, type VaultModel } from './model.js';
+import { salvageFrontmatter } from '../frontmatter.js';
 import { entityStubPath, isSafeStubName, renderEntityStub, type EntityStubKind } from './stub-template.js';
 
 export const HYGIENE_COMMANDS = [
+  'frontmatter',
   'hook-echoes',
   'junk-projects',
   'digests',
@@ -122,6 +124,48 @@ function plainText(target: string, alias: string | undefined): string {
 }
 
 const LINK_IN_STRING = /^\s*\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]\s*$/;
+
+// ---------------------------------------------------------------------------
+// frontmatter
+// ---------------------------------------------------------------------------
+
+const FM_INNER = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+
+/** Words (2+ letters/digits) of a text, or of every key and value of an object, with their count. */
+function wordCounts(value: unknown, out = new Map<string, number>()): Map<string, number> {
+  if (Array.isArray(value)) {
+    for (const v of value) wordCounts(v, out);
+  } else if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) { wordCounts(k, out); wordCounts(v, out); }
+  } else {
+    for (const [w] of String(value ?? '').matchAll(/[\p{L}\p{N}]{2,}/gu)) out.set(w, (out.get(w) ?? 0) + 1);
+  }
+  return out;
+}
+
+/**
+ * Rewrite frontmatter that is not valid YAML from its salvaged properties. Only
+ * when nothing is lost: every word of the damaged block must still be in what
+ * the new block reads back as. The rest is reported and left untouched.
+ */
+export function cmdFrontmatter(model: VaultModel, opts: HygieneOptions): void {
+  for (const note of model.active()) {
+    if (!inScope(note.path, opts) || note.data || !note.parseError) continue;
+    const block = FM_INNER.exec(note.fmText)?.[1];
+    if (block === undefined) continue;
+    note.data = normaliseDates(salvageFrontmatter(block)) as Record<string, any>;
+    note.dataDirty = true;
+    const after = wordCounts(parseNote(note.path, renderNote(note)).data);
+    const lost = [...wordCounts(block)].filter(([w, n]) => (after.get(w) ?? 0) < n).map(([w]) => w);
+    if (lost.length > 0) {
+      note.data = undefined;
+      note.dataDirty = false;
+      model.record('frontmatter', note.path, 'needs-manual-fix', { error: note.parseError, lost: lost.slice(0, 10) });
+      continue;
+    }
+    model.record('frontmatter', note.path, 'repair-yaml', { error: note.parseError });
+  }
+}
 
 // ---------------------------------------------------------------------------
 // hook-echoes
@@ -522,6 +566,7 @@ export function cmdBrokenLinks(model: VaultModel, opts: HygieneOptions): void {
 // ---------------------------------------------------------------------------
 
 const RUNNERS: Record<HygieneCommand, (m: VaultModel, o: HygieneOptions) => void> = {
+  frontmatter: cmdFrontmatter,
   'hook-echoes': cmdHookEchoes,
   'junk-projects': cmdJunkProjects,
   digests: cmdDigests,

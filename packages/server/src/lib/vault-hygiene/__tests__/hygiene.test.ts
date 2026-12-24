@@ -68,6 +68,27 @@ async function plan(commands: Parameters<typeof planHygiene>[2], extra = {}) {
 const change = (r: Awaited<ReturnType<typeof plan>>, p: string) => r.plan.find((c) => c.path === p);
 const dataOf = (text: string) => matter(text, {}).data;
 
+describe('frontmatter', () => {
+  const damaged = '---\ntype: task\ntitle: Paint the fence\ntags:\n- garden\ndescription: >-\nBuy primer: two cans\nand a brush.\n---\n# Paint the fence\n\nBody kept.\n';
+
+  it('rewrites invalid YAML as valid YAML when no word is lost, body untouched', async () => {
+    writeFileSync(path.join(root, 'Notes/fence.md'), damaged);
+    const r = await plan(['frontmatter']);
+    const c = change(r, 'Notes/fence.md') as any;
+    const after = c.newContent as string;
+    expect(dataOf(after)).toEqual({ type: 'task', title: 'Paint the fence', tags: ['garden'], description: 'Buy primer: two cans and a brush.' });
+    expect(after.endsWith('# Paint the fence\n\nBody kept.\n')).toBe(true);
+    expect(r.plan).toHaveLength(1); // valid notes are not reformatted
+  });
+
+  it('reports a block it cannot save in full and leaves it alone', async () => {
+    writeFileSync(path.join(root, 'Notes/lossy.md'), '---\nstray words here\ntitle: "Lossy\n---\n# Lossy\n');
+    const r = await plan(['frontmatter']);
+    expect(change(r, 'Notes/lossy.md')).toBeUndefined();
+    expect(r.report.log).toContainEqual(expect.objectContaining({ path: 'Notes/lossy.md', action: 'needs-manual-fix' }));
+  });
+});
+
 describe('sub-commands (dry-run planning)', () => {
   it('hook-echoes archives echo captures only', async () => {
     const r = await plan(['hook-echoes']);

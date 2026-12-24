@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { config } from '../config.js';
 import { recallForHook } from '../lib/recall-api.js';
 import { readNote } from '../lib/vault.js';
-import { parseFrontmatter } from '../lib/frontmatter.js';
+import { parseFrontmatterLenient } from '../lib/frontmatter.js';
 import { sanitizePath } from '../lib/sanitize.js';
 import { wrapToolHandler } from '../lib/tool-wrapper.js';
 
@@ -41,7 +41,7 @@ export function register(server: McpServer): void {
     wrapToolHandler('search', async (params) => {
       const query = String(params.query ?? '').trim();
       if (!query) return text({ results: [] });
-      const recall = await recallForHook({ query, limit: SEARCH_LIMIT, kinds: 'both' });
+      const recall = await recallForHook({ query, limit: SEARCH_LIMIT, kinds: 'both' }, undefined, { solicited: true });
       const merged = [...recall.memories, ...recall.notes].sort((a, b) => b.score - a.score);
       const seen = new Set<string>();
       const results: Array<{ id: string; title: string; url: string }> = [];
@@ -63,7 +63,7 @@ export function register(server: McpServer): void {
     wrapToolHandler('fetch', async (params) => {
       const notePath = sanitizePath(String(params.id ?? ''));
       const { content } = await readNote(notePath);
-      const { data } = parseFrontmatter(content);
+      const { data } = parseFrontmatterLenient(content);
       const title =
         (typeof data.title === 'string' && data.title) ||
         notePath.split('/').pop()?.replace(/\.md$/, '') ||

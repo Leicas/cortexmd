@@ -1,5 +1,7 @@
 import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { logger } from './logger.js';
+import { compactSchema } from './tool-meta.js';
+import { recordToolsListed } from './tool-usage.js';
 
 /**
  * Tool profile membership. Every tool is ALWAYS registered and enabled; a
@@ -16,20 +18,22 @@ import { logger } from './logger.js';
  * Sizes:
  *   tiny     = 6 tools
  *   nav      = 15
- *   standard = 18 (DEFAULT: what the shipped hooks/instruction templates use)
+ *   adaptive = DEFAULT: `standard`, minus the optional tools nobody called for
+ *              30 days, plus the hidden ones that cost more to look up than to
+ *              list (lib/tool-usage.ts). Recomputed once a day.
+ *   standard = 18 (fixed: what the shipped hooks/instruction templates use)
  *   chatgpt  = standard + `search` + `fetch` (ChatGPT connector / deep research)
  *   core     = 39 (includes the 7 CLI/hook dependencies)
  *   lean     = core + 20
  *   full     = everything (TOOL_PROFILE=full restores the pre-1.21 surface)
  */
-export type ToolProfile = 'tiny' | 'nav' | 'standard' | 'chatgpt' | 'core' | 'lean' | 'full';
+export type ToolProfile = 'adaptive' | 'tiny' | 'nav' | 'standard' | 'chatgpt' | 'core' | 'lean' | 'full';
 
 /**
- * Default profile. Covers the session protocol in server-instructions.ts and
- * the templates/hooks (wakeup → recall/store → notes → diary, plus the
- * step-by-step code_* navigation) and the two lazy-loading meta-tools.
+ * The session protocol of server-instructions.ts (wakeup → recall/store →
+ * notes → diary) and the two lazy-loading meta-tools: never dropped.
  */
-const STANDARD: ReadonlyArray<string> = [
+export const ESSENTIAL_TOOLS: ReadonlyArray<string> = [
   'memory_wakeup',
   'memory_recall',
   'memory_store',
@@ -37,6 +41,12 @@ const STANDARD: ReadonlyArray<string> = [
   'notes_get',
   'notes_upsert',
   'agent_diary_append',
+  'tool_search',
+  'tool_invoke',
+];
+
+/** Useful to many, dead weight to some: `adaptive` drops the ones nobody calls. */
+export const OPTIONAL_TOOLS: ReadonlyArray<string> = [
   'agent_diary_read',
   'code_repo_list',
   'code_file_outline',
@@ -46,9 +56,10 @@ const STANDARD: ReadonlyArray<string> = [
   'code_symbol_callees',
   'code_change_impact',
   'code_call_chain',
-  'tool_search',
-  'tool_invoke',
 ];
+
+/** Everything the shipped hooks and instruction templates name. */
+export const STANDARD_TOOLS: ReadonlyArray<string> = [...ESSENTIAL_TOOLS, ...OPTIONAL_TOOLS];
 
 /** ChatGPT connector pair (src/tools/search-fetch.ts). */
 const CHATGPT_EXTRAS: ReadonlyArray<string> = ['search', 'fetch'];
@@ -146,19 +157,21 @@ function compose(...lists: ReadonlyArray<ReadonlyArray<string>>): Set<string> {
 const PROFILE_SETS: Record<Exclude<ToolProfile, 'full'>, Set<string>> = {
   tiny: compose(TINY, ['tool_invoke']),
   nav: compose(TINY, NAV_EXTRAS, ['tool_invoke']),
-  standard: compose(STANDARD),
-  chatgpt: compose(STANDARD, CHATGPT_EXTRAS),
+  // Starting point; the live set comes from applyToolProfile's `surface`.
+  adaptive: compose(STANDARD_TOOLS),
+  standard: compose(STANDARD_TOOLS),
+  chatgpt: compose(STANDARD_TOOLS, CHATGPT_EXTRAS),
   core: compose(TINY, NAV_EXTRAS, CORE_EXTRAS, ['tool_invoke']),
   lean: compose(TINY, NAV_EXTRAS, CORE_EXTRAS, LEAN_EXTRAS, ['tool_invoke']),
 };
 
-const VALID: ReadonlySet<string> = new Set(['tiny', 'nav', 'standard', 'chatgpt', 'core', 'lean', 'full']);
+const VALID: ReadonlySet<string> = new Set(['adaptive', 'tiny', 'nav', 'standard', 'chatgpt', 'core', 'lean', 'full']);
 
-export const DEFAULT_TOOL_PROFILE: ToolProfile = 'standard';
+export const DEFAULT_TOOL_PROFILE: ToolProfile = 'adaptive';
 
 /**
  * Resolve the profile name (TOOL_PROFILE, legacy OBSIDIAN_TOOL_PROFILE).
- * Unset/unknown → `standard`. Reduced profiles only trim what `tools/list`
+ * Unset/unknown → `adaptive`. Reduced profiles only trim what `tools/list`
  * advertises; hidden tools remain callable via `tool_invoke` (for clients that
  * only call listed tools) and via direct `tools/call` (raw MCP clients).
  * `full` advertises every tool, as before 1.21.
@@ -195,6 +208,14 @@ interface ListToolsResult {
   [key: string]: unknown;
 }
 
+/** Drop what every client assumes anyway: schema boilerplate and `taskSupport: forbidden`. */
+function compactTool<T extends { name: string } & Record<string, unknown>>(tool: T): T {
+  const out: Record<string, unknown> = { ...tool };
+  if (tool.inputSchema && typeof tool.inputSchema === 'object') out.inputSchema = compactSchema(tool.inputSchema as Record<string, unknown>);
+  if ((tool.execution as { taskSupport?: string } | undefined)?.taskSupport === 'forbidden') delete out.execution;
+  return out as T;
+}
+
 type RawHandler = (request: unknown, extra: unknown) => Promise<unknown>;
 
 /**
@@ -220,6 +241,8 @@ export function applyToolProfile(
    * pack is installed). A failing callback advertises nothing extra.
    */
   dynamicAdvertise?: () => Promise<ReadonlyArray<string>> | ReadonlyArray<string>,
+  /** Replaces the profile's fixed set, read on every `tools/list` (adaptive). */
+  surface?: () => ReadonlyArray<string>,
 ): ToolProfileResult {
   const base = profileMembership(profile);
   const allowed = base && alsoAdvertise.length > 0 ? new Set([...base, ...alsoAdvertise]) : base;
@@ -258,7 +281,13 @@ export function applyToolProfile(
         dynamic = [];
       }
     }
-    return { ...result, tools: result.tools.filter((t) => allowed.has(t.name) || dynamic.includes(t.name)) };
+    let live: ReadonlySet<string> = allowed;
+    if (surface) {
+      try { live = new Set([...surface(), ...alsoAdvertise]); } catch { live = allowed; }
+    }
+    const tools = result.tools.filter((t) => live.has(t.name) || dynamic.includes(t.name)).map(compactTool);
+    recordToolsListed(tools.map((t) => t.name));
+    return { ...result, tools };
   });
 
   let kept = 0;

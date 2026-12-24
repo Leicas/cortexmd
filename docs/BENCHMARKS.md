@@ -211,7 +211,7 @@ behaviour. Every default below was chosen on the real-vault eval (262 queries,
 | Memory kinds / low-priority tier | every note is classified episodic / semantic / procedural (`lib/memory-kind.ts`). Semantic + procedural rank first; episodic notes are the low-priority tier: digests and email captures ×0.5 unless the query asks for them, other episodic notes ×1 (`RECALL_EPISODIC_PENALTY`). `kinds` / `includeEpisodic` on the tool make the scope strict or lift the demotion | `RECALL_LOW_TIER_PENALTY=1`; `RECALL_EPISODIC=exclude` drops episodic by default (−2.7 pt R@5, −10 pt on temporal queries) |
 | Time-aware queries | "last week", "en octobre", "as of March" → inclusive date filter (±1 day slack, UTC vs local), searched on the stripped query; "latest" → recency tie-breaker (±0.06); a parsed period with no match is dropped once and the response says so | `RECALL_TIME_QUERY=off`, `RECALL_TIME_SLACK_DAYS` |
 | Diversity | MMR λ = 0.85 | `RECALL_MMR_LAMBDA` |
-| Abstention | nothing returned when best BM25 ÷ query IDF mass < 2.5 **and** best cosine < 0.55; flagged "low confidence" below 6 | `RECALL_MIN_EVIDENCE=off` |
+| Abstention | each hit gets a confidence: (BM25 ÷ query IDF mass) / 20 + cosine / 0.6 (lexical ÷ 3.6 alone when embeddings are off). Below 0.7 it is not returned, below 1 it is flagged "low confidence"; the unasked-for hook block only takes hits ≥ 1. See [Hook noise](#hook-noise--what-gets-injected-without-being-asked) | `RECALL_MIN_EVIDENCE=off` |
 | Scope | `durable`: `type: memory` plus non-memory notes of semantic / procedural kind ×0.8; structural notes (index, task, template, code) and non-memory episodic notes (diary days, EmailLog, email digests) are filtered **before** ranking | `RECALL_SCOPE=memory` |
 | Graph arm | off; when on, seeded from the fused top-5 and credited to non-seed notes only, weight 0.1 | `PPR_RECALL=true`, `PPR_WEIGHT` |
 
@@ -244,7 +244,8 @@ abstention, so it is now the default.
 The eval pins "now" to the vault's latest note day (`--now auto`), so
 relative-date queries ("last week") stay reproducible on a frozen snapshot.
 
-Abstention trade-off on the 20 negative queries (memory scope; "lost" =
+*Until v1.23 the floor tested the two signals separately; the tables above were
+measured with it.* Abstention trade-off on the 20 negative queries (memory scope; "lost" =
 positive queries that returned nothing). The lexical floor was swept with
 whole-note embeddings (cosine floor 0.5); with chunk embeddings the best-chunk
 cosine runs higher and 0.55–0.6 gives the same split:
@@ -282,6 +283,26 @@ Keep the two sets apart: tune on a dev set (`--dataset .realvault-eval/queries`)
 and report on the held-out one (`--dataset .realvault-eval/heldout`). Never
 adjust parameters against the held-out set; when it has been looked at too
 often, label a new one.
+
+### Hook noise — what gets injected without being asked
+
+The UserPromptSubmit hook adds up to 3 items to every prompt, so an irrelevant
+one is paid for on every turn. Measured on `POST /api/recall` with the same two
+query sets, plus prompts that name no subject ("continue", "fix the tests"…).
+Before: separate lexical and cosine floors, per query. After: one confidence per
+hit, floor 1 for the hook.
+
+| | Tuning set, before | after | Held-out set, before | after |
+|---|---|---|---|---|
+| Right note injected (answerable queries) | 87.2 % | 87.2 % | 74 of 110 | 72 of 110 |
+| Items injected per no-answer query | 2.45 | 0.65 | 2.92 | 2.0 |
+| Items injected per subject-less prompt (two lists) | 2.45 / 2.9 | 0.6 / 0.5 | 2.5 / 2.85 | 0.6 / 0.5 |
+
+The held-out set was run once and not used for tuning. It shows the limit of
+this floor: on a no-answer query that is close to the vault's subjects, the hook
+still injects 2 items on average and stays silent 17 % of the time. The strict
+floor applies neither to a search the user asked for (`memory_recall`, ChatGPT's
+`search`) nor to vaults under 200 notes, where IDF is too coarse to calibrate.
 
 ## Where this sits vs. the competition
 

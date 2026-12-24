@@ -9,7 +9,7 @@ import { updateGraphForNote } from '../lib/graph.js';
 import { appendJournalEntry } from '../lib/journal.js';
 import { wrapToolHandler } from '../lib/tool-wrapper.js';
 import { sanitizePath, sanitizeContent } from '../lib/sanitize.js';
-import { findSimilarNotes } from '../lib/similar-notes.js';
+import { findSimilarNotes, similarForResponse } from '../lib/similar-notes.js';
 import { detectEntities } from '../lib/entity-detector.js';
 import { registerEntity } from '../lib/entity-registry.js';
 import { autoLinkEntities, repairWikilinks, selectAutoRelated, seedEntityKg } from '../lib/auto-link.js';
@@ -213,15 +213,13 @@ function schedulePostWrite(notePath: string, finalContent: string): void {
 export function register(server: McpServer): void {
   server.tool(
     "notes_upsert",
-    `Create or update a note in the vault with support for replace, append, or section-merge modes.
-
-Use wiki-links in content to build the knowledge graph: [[Note Name]] links to another note, [[Note Name|display text]] customizes the displayed text, and [[Note Name#Heading]] links to a specific section. Every wiki-link creates a bidirectional connection visible in graph_neighbors, so proactively link to related people ([[CRM/John Doe.md]]), projects ([[Projects/Acme.md]]), and concepts. Well-linked notes surface better in search and recall.`,
+    `Create or update a note (replace, append, or merge one section). Link people, projects and concepts with [[wiki-links]] ([[Note]], [[Note|text]], [[Note#Heading]]): linked notes rank higher in recall. Returns the etag and the most similar notes.`,
     {
       path: z.string().describe("Vault-relative path to the note"),
-      content: z.string().describe("Markdown content to write or merge. Embed [[wiki-links]] to connect this note to related notes — each link strengthens the knowledge graph"),
-      mergeMode: z.enum(["replace", "append", "section"]).describe("How to merge content: replace, append, or section"),
-      sectionTitle: z.string().optional().describe("Section title for section merge mode"),
-      ifMatch: z.string().optional().describe("ETag for optimistic concurrency (replace mode)"),
+      content: z.string().describe("Markdown to write or merge"),
+      mergeMode: z.enum(["replace", "append", "section"]).describe("section = replace the section named sectionTitle"),
+      sectionTitle: z.string().optional().describe("Heading, for mergeMode=section"),
+      ifMatch: z.string().optional().describe("etag from notes_get: refuse to overwrite a newer version (replace)"),
     },
     wrapToolHandler("notes_upsert", async (params) => {
       const notePath = sanitizePath(params.path as string);
@@ -236,7 +234,7 @@ Use wiki-links in content to build the knowledge graph: [[Note Name]] links to a
       // Compute similar notes ONCE per upsert (no LLM rerank — internal
       // enrichment/suggestion work should not pay for a reranker pass). The
       // same result feeds both the auto-link enrichment and the response.
-      const { similarNotes, suggestion } = await findSimilarNotes(noteContent, notePath);
+      const { similarNotes } = await findSimilarNotes(noteContent, notePath);
 
       /**
        * Build the tool response from the etag + already-computed similar notes.
@@ -245,8 +243,7 @@ Use wiki-links in content to build the knowledge graph: [[Note Name]] links to a
       const buildResponse = (etag: string, content: string) => {
         const responseData: Record<string, unknown> = { path: notePath, updated: true, etag };
         if (similarNotes.length > 0) {
-          responseData.similarNotes = similarNotes;
-          responseData.suggestion = suggestion;
+          responseData.similarNotes = similarForResponse(similarNotes);
         }
         addEntitySuggestions(responseData, content, notePath);
         return {

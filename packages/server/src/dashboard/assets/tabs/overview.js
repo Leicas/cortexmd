@@ -9,12 +9,20 @@
 // Tool-table sort state belongs to this tab (not the core).
 var sortCol = 'count';
 var sortDir = -1;
+// Tools not called for this long are folded under a button.
+var IDLE_MS = 30 * 86400000;
+var showIdle = false;
 
 export default {
   id: 'overview',
 
   /** One-time: wire sortable table headers. */
   init(el, ctx) {
+    var more = ctx.$('toolTableMore');
+    if (more) more.addEventListener('click', function () {
+      showIdle = !showIdle;
+      if (ctx.data.toolCalls) renderToolTable(el, ctx, ctx.data.toolCalls);
+    });
     el.querySelectorAll('th[data-col]').forEach(function (th) {
       th.addEventListener('click', function () {
         var col = th.getAttribute('data-col');
@@ -46,6 +54,7 @@ export default {
 
     renderStatusStrip(ctx, d);
     renderKpis(ctx, d, dv);
+    renderContext(ctx, d.context);
     renderServer(ctx);
     renderOpsSparks(ctx);
     renderAttention(el, ctx, d, dv);
@@ -78,6 +87,7 @@ function renderStatusStrip(ctx, d) {
   // Local LLM — configured + available.
   var llm = d.llmStatus || {};
   if (!llm.configured) setPill(ctx, 'stLlm', 'muted', 'Local LLM off');
+  else if (llm.available && llm.reranker && llm.reranker.circuitBreaker.state !== 'closed') setPill(ctx, 'stLlm', 'warn', 'LLM up, reranking paused');
   else if (llm.available) setPill(ctx, 'stLlm', 'ok', 'Local LLM up');
   else setPill(ctx, 'stLlm', 'bad', 'Local LLM down');
 
@@ -140,7 +150,12 @@ function renderKpis(ctx, d, dv) {
   // 2. Error Rate %
   var erp = dv.errorRatePct != null ? dv.errorRatePct : 0;
   setLive('errorRate', erp + '%');
-  if ($('errorPct')) $('errorPct').textContent = fmt.fmt(d.errorResponses || 0) + ' errors / non-health reqs';
+  var rew = d.recentErrorWindow;
+  if ($('errorPct')) {
+    $('errorPct').textContent = rew
+      ? 'last hour: ' + fmt.fmt(rew.errors) + ' of ' + fmt.fmt(rew.requests) + ' · all-time ' + (dv.errorRateTotalPct || 0) + '%'
+      : fmt.fmt(d.errorResponses || 0) + ' errors / non-health reqs';
+  }
   if ($('errorPill')) $('errorPill').innerHTML = pillHtml(stateFor(erp, 'errorRatePct'), erp < 1 ? 'healthy' : erp <= 5 ? 'elevated' : 'high');
 
   // 3. Latency Health
@@ -196,6 +211,51 @@ function renderTempBar(ctx, mt, tot) {
     return '<div class="seg ' + cls + '" style="width:' + ((n / tot) * 100).toFixed(1) + '%"></div>';
   }
   bar.innerHTML = seg('seg-hot', mt.hot) + seg('seg-warm', mt.warm) + seg('seg-cold', mt.cold);
+}
+
+// ── Band B″ — Context (payload.context, model/context.ts) ────────────────────
+
+function renderContext(ctx, c) {
+  var $ = ctx.$, fmt = ctx.fmt.fmt, esc = ctx.esc;
+  var band = $('ctxBand');
+  if (!band) return;
+  band.style.display = c ? '' : 'none';
+  if (!c) return;
+
+  $('ctxWindow').textContent = 'last ' + c.windowDays + ' days'
+    + (c.since ? ' · counted since ' + c.since : ' · nothing counted yet') + ' · 1 token ≈ 4 characters';
+  ctx.setLive('ctxManifest', '~' + fmt(c.listedTokens) + ' tokens');
+  $('ctxManifestSub').textContent = c.listed.length + ' of ' + c.registered + ' tools listed'
+    + (c.lists ? ' · sent ' + fmt(c.lists) + ' times' : '')
+    + ' · listing all would take ~' + fmt(c.registeredTokens);
+  var pct = c.registeredTokens ? Math.min(100, (c.listedTokens / c.registeredTokens) * 100) : 0;
+  $('ctxManifestBar').innerHTML = '<div class="seg" style="width:' + pct.toFixed(1) + '%;background:var(--brand)"></div>';
+  $('ctxManifestBar').setAttribute('aria-label', 'Listed tools: ' + Math.round(pct) + '% of the full tool list');
+
+  var changes = [];
+  function change(label, names) {
+    if (names.length) changes.push('<div class="card-sub" style="margin:.25rem 0 0">' + label + ': <span class="mono">' + names.map(esc).join(', ') + '</span></div>');
+  }
+  change('Dropped (unused for ' + c.windowDays + ' days)', c.dropped);
+  change('Added (often looked up)', c.promoted);
+  change('Listed but idle', c.idle);
+  $('ctxChanges').innerHTML = changes.join('');
+
+  var rows = Object.keys(c.tools).map(function (n) { return { name: n, calls: c.tools[n].calls, tokens: c.tools[n].tokens }; })
+    .filter(function (r) { return r.tokens > 0; })
+    .sort(function (a, b) { return b.tokens - a.tokens; });
+  var max = rows.length ? rows[0].tokens : 1;
+  $('ctxReplies').innerHTML = rows.length
+    ? rows.slice(0, 8).map(function (r) {
+        return '<div class="cat-row"><span class="cat-label ctx-label" title="' + ctx.escAttr(r.name) + '">' + esc(r.name) + '</span>'
+          + '<div class="cat-bar-wrap"><div class="cat-bar" style="width:' + Math.max(1, (r.tokens / max) * 100).toFixed(1) + '%;background:var(--brand)"></div></div>'
+          + '<span class="ctx-num mono">' + fmt(r.tokens) + ' · ' + fmt(Math.round(r.tokens / r.calls)) + '</span></div>';
+      }).join('')
+    : '<span class="empty-msg">No tool call counted yet.</span>';
+
+  $('ctxNever').style.display = c.neverCalled.length ? '' : 'none';
+  $('ctxNeverHead').textContent = c.neverCalled.length + ' registered tools have never been called';
+  $('ctxNeverList').textContent = c.neverCalled.join(', ');
 }
 
 // ── Band B′ — Server card (GET /health) ──────────────────────────────────────
@@ -256,7 +316,7 @@ function renderServer(ctx) {
     if (rss != null) hp.push('rss ' + rss + ' MB');
     setLive('srvHeap', hp.join(' · '));
   } else {
-    setLive('srvHeap', 'n/a (older server)');
+    setLive('srvHeap', 'n/a (sign in to see it)');
   }
   var bar = $('srvHeapBar');
   if (bar) {
@@ -417,6 +477,16 @@ function renderToolTable(el, ctx, tc) {
     tbody.innerHTML = '<tr><td colspan="8" class="empty-msg" style="text-align:center">No tool calls recorded</td></tr>';
     return;
   }
+  // Fold the tools nobody has called for a month.
+  var cutoff = Date.now() - IDLE_MS;
+  var idle = entries.filter(function (e) { return (e[1].lastCalled || 0) < cutoff; });
+  var more = ctx.$('toolTableMore');
+  if (more) {
+    more.style.display = idle.length ? '' : 'none';
+    more.textContent = (showIdle ? 'Hide ' : 'Show ') + idle.length + ' tool' + (idle.length > 1 ? 's' : '') + ' not called for 30 days';
+    more.setAttribute('aria-expanded', showIdle ? 'true' : 'false');
+  }
+  if (!showIdle) entries = entries.filter(function (e) { return idle.indexOf(e) < 0; });
   // Max avg-latency across tools → relative bar width.
   var maxAvg = 1;
   entries.forEach(function (e) { if (e[1].avgLatency > maxAvg) maxAvg = e[1].avgLatency; });
@@ -494,7 +564,8 @@ function regTitle(reg) {
   var parts = [];
   if (reg.baselineP95 > 0) parts.push('p95 ' + Math.round(reg.p95) + 'ms vs baseline ' + Math.round(reg.baselineP95) + 'ms (' + reg.ratio + 'x)');
   else parts.push('p95 ' + Math.round(reg.p95) + 'ms · no baseline');
-  if (reg.tailRatio) parts.push('tail max/p95 ' + reg.tailRatio + 'x');
+  if (reg.samples != null) parts.push('last ' + reg.samples + ' call' + (reg.samples === 1 ? '' : 's'));
+  if (reg.tailRatio) parts.push('all-time max ' + reg.tailRatio + 'x p95');
   return parts.join(' · ');
 }
 

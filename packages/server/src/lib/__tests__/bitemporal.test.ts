@@ -16,7 +16,9 @@ vi.mock('../../config.js', () => ({ config: mockConfig }));
 // so dormancy is proven to be driven purely by the FLAG, not by KG state.
 const kgSupersede = vi.fn(() => ({ newId: 'newid', supersededIds: [] as string[] }));
 const kgQueryEntity = vi.fn(() => ({ entity: null, triples: [] as any[] }));
+const kgAddTriple = vi.fn(() => ({ id: 'tid', created: true }));
 vi.mock('../knowledge-graph.js', () => ({
+  kgAddTriple,
   kgSupersede,
   kgQueryEntity,
   isKgInitialized: () => true,
@@ -32,20 +34,22 @@ const {
   withinWindow,
   toIso,
   SINGLE_VALUED,
+  isSingleFactNote,
+  noteProject,
   runSupersessionPass,
   runSupersessionForNotes,
 } = await import('../bitemporal.js');
 
 describe('bitemporal — extractFacts', () => {
   it('extracts an office-location fact from a "moved to" sentence', () => {
-    const facts = extractFacts('office update', 'The office has moved to Building C, floor 3.');
+    const facts = extractFacts('office update', 'The team office has moved to Building C, floor 3.');
     expect(facts).toEqual([
       { subject: 'team office', predicate: 'office_location', object: 'Building C' },
     ]);
   });
 
   it('extracts an office-location fact from an "is located in" sentence', () => {
-    const facts = extractFacts('office', 'Our office is located in Building A right now.');
+    const facts = extractFacts('office', 'Our team office is located in Building A right now.');
     expect(facts).toEqual([
       { subject: 'team office', predicate: 'office_location', object: 'Building A' },
     ]);
@@ -59,10 +63,22 @@ describe('bitemporal — extractFacts', () => {
   });
 
   it('extracts a primary-database fact', () => {
-    const facts = extractFacts('arch', 'We chose Postgres as the primary database.');
+    const facts = extractFacts('arch', 'We chose Postgres as the primary database for the billing service.');
     expect(facts).toEqual([
       { subject: 'billing service', predicate: 'primary_database', object: 'Postgres' },
     ]);
+  });
+
+  it('yields nothing when the sentence does not say whose office / database it is', () => {
+    expect(extractFacts('x', 'The office has moved to Building C.')).toEqual([]);
+    expect(extractFacts('x', 'We chose Postgres as our primary database.')).toEqual([]);
+    expect(extractFacts('x', 'Dana is now the tech lead of the project.')).toEqual([]);
+  });
+
+  it('scopes an unnamed subject to the project the note is about', () => {
+    expect(extractFacts('x', 'We chose Postgres as our primary database.', 'atlas'))
+      .toEqual([{ subject: 'atlas project', predicate: 'primary_database', object: 'Postgres' }]);
+    expect(extractFacts('x', 'The office has moved to Building C.', 'atlas')[0].subject).toBe('atlas office');
   });
 
   it('only emits predicates in the single-valued allowlist', () => {
@@ -76,7 +92,7 @@ describe('bitemporal — extractFacts', () => {
   });
 
   it('multi-valued predicates are NOT in the allowlist', () => {
-    for (const p of ['mentions_person', 'co_mentioned', 'tagged', 'links_to', 'in_collection']) {
+    for (const p of ['mentions_person', 'co_mentioned', 'tagged', 'links_to', 'in_collection', 'runs_on']) {
       expect(SINGLE_VALUED.has(p)).toBe(false);
     }
   });
@@ -192,7 +208,7 @@ describe('bitemporal — active (flag on)', () => {
 
   it('calls kgSupersede for a derived single-valued fact using the note valid_from', async () => {
     kgSupersede.mockReturnValue({ newId: 'n1', supersededIds: [] });
-    await runSupersessionPass('Memories/new.md', { date: '2026-02-01' }, 'The office has moved to Building C.');
+    await runSupersessionPass('Memories/new.md', { date: '2026-02-01' }, 'The team office has moved to Building C.');
     expect(kgSupersede).toHaveBeenCalledTimes(1);
     expect(kgSupersede).toHaveBeenCalledWith(
       'team office',
@@ -209,7 +225,7 @@ describe('bitemporal — active (flag on)', () => {
       entity: null,
       triples: [{ id: 'oldTripleId', source: 'Memories/old.md' } as any],
     });
-    const res = await runSupersessionPass('Memories/new.md', { date: '2026-02-01' }, 'The office has moved to Building C.');
+    const res = await runSupersessionPass('Memories/new.md', { date: '2026-02-01' }, 'The team office has moved to Building C.');
 
     expect(res.applied).toBe(true);
     expect(res.stamped).toEqual(['Memories/old.md']);
@@ -227,8 +243,59 @@ describe('bitemporal — active (flag on)', () => {
 
   it('does not stamp when there is no superseded rival', async () => {
     kgSupersede.mockReturnValue({ newId: 'n1', supersededIds: [] });
-    const res = await runSupersessionPass('Memories/new.md', { date: '2026-02-01' }, 'office moved to Building C');
+    const res = await runSupersessionPass('Memories/new.md', { date: '2026-02-01' }, 'Team office moved to Building C');
+    expect(kgSupersede).toHaveBeenCalledTimes(1);
     expect(res.stamped).toEqual([]);
     expect(writeNote).not.toHaveBeenCalled();
+  });
+
+  it("one project's database choice never touches another project's", async () => {
+    kgSupersede.mockReturnValue({ newId: 'n1', supersededIds: [] });
+    const say = (db: string, p: string) => `We chose ${db} as our primary database. [[Projects/${p}]]`;
+    await runSupersessionPass('Memories/a.md', { date: '2026-01-01' }, say('Postgres', 'atlas'));
+    await runSupersessionPass('Memories/b.md', { date: '2026-02-01' }, say('SQLite', 'lumen'));
+    const subjects = kgSupersede.mock.calls.map((c) => (c as unknown[])[0]);
+    expect(subjects).toEqual(['atlas project', 'lumen project']);
+  });
+
+  it('a generic subject ("the server") is scoped to the project, or skipped', async () => {
+    kgSupersede.mockReturnValue({ newId: 'n1', supersededIds: [] });
+    const fm = { date: '2026-02-01', category: 'fact' };
+    await runSupersessionPass('Memories/fact/a.md', fm, 'The server is located in Paris.');
+    expect(kgSupersede).not.toHaveBeenCalled();
+    await runSupersessionPass('Memories/fact/a.md', fm, 'The server is located in Paris. [[Projects/atlas]]');
+    expect((kgSupersede.mock.calls[0] as unknown[])[0]).toBe('server (atlas)');
+  });
+
+  it('runs_on is recorded but closes nothing (seen live: "server-2" then "CPU")', async () => {
+    kgAddTriple.mockClear();
+    await runSupersessionPass('Memories/fact/b.md', { date: '2026-02-01', category: 'fact' }, 'Whisper Base runs on CPU.');
+    expect(kgSupersede).not.toHaveBeenCalled();
+    expect(kgAddTriple).toHaveBeenCalledWith('Whisper Base', 'runs_on', 'CPU', { validFrom: '2026-02-01', source: 'Memories/fact/b.md' });
+  });
+
+  it('never hides a note that says more than the fact that changed', async () => {
+    const many = 'The team office is in Building A. Badges are blue. Parking is behind the bakery. Lunch is at noon.';
+    kgSupersede.mockReturnValue({ newId: 'n1', supersededIds: ['old'] });
+    kgQueryEntity.mockReturnValue({ entity: null, triples: [{ id: 'old', source: 'Memories/old.md' } as any] });
+    readNote.mockResolvedValue({ content: `---\ndate: 2026-01-10\n---\n${many}`, etag: 'x' });
+    const res = await runSupersessionPass('Memories/new.md', { date: '2026-02-01' }, 'The team office has moved to Building C.');
+    expect(res.stamped).toEqual([]);
+    expect(writeNote).not.toHaveBeenCalled();
+  });
+});
+
+describe('bitemporal — note scope helpers', () => {
+  it('noteProject: frontmatter first, then the only project link, else nothing', () => {
+    expect(noteProject({ project: '[[Projects/Atlas]]' }, '')).toBe('atlas');
+    expect(noteProject({}, 'x [[Projects/atlas]] y [[Projects/atlas|Atlas]]')).toBe('atlas');
+    expect(noteProject({}, '[[Projects/atlas]] [[Projects/lumen]]')).toBeUndefined();
+    expect(noteProject({}, 'no link')).toBeUndefined();
+  });
+
+  it('isSingleFactNote ignores headings and link-only lines', () => {
+    expect(isSingleFactNote('# Office\n\nThe team office is in Building A, floor 3.\n\n- [[Projects/atlas]]\n')).toBe(true);
+    expect(isSingleFactNote('One thing. Another thing. A third thing.')).toBe(false);
+    expect(isSingleFactNote('x'.repeat(301))).toBe(false);
   });
 });

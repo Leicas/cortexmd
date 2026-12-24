@@ -1,4 +1,5 @@
 import { recordToolCall, recordToolCallDetailed } from './metrics.js';
+import { recordToolUse } from './tool-usage.js';
 import { logger } from './logger.js';
 import { markActivity } from './activity.js';
 import { config } from '../config.js';
@@ -136,6 +137,9 @@ export function wrapToolHandler(
       delete result._detail;
       recordToolCall(toolName, durationMs);
       recordToolCallDetailed(toolName, durationMs, undefined, detail);
+      let outChars = 0;
+      for (const c of result.content ?? []) outChars += typeof c.text === 'string' ? c.text.length : 0;
+      recordToolUse(toolName, { outChars, sessionId });
 
       // Record code-nav token savings for tracked tools.
       // Compute response token estimate from the JSON-serialized content.
@@ -158,6 +162,7 @@ export function wrapToolHandler(
       const error = err instanceof Error ? err : new Error(String(err));
       recordToolCall(toolName, durationMs, error.message);
       recordToolCallDetailed(toolName, durationMs, error.message, argsSummary);
+      recordToolUse(toolName, { outChars: error.message.length, sessionId });
 
       logger.error(`Tool ${toolName} failed`, {
         error: error.message,

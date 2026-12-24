@@ -351,7 +351,8 @@ preferences/corrections; cortexmd is for what must survive across projects, mach
 2. **Code in an indexed repo** (`code_repo_list` lists it): acquire information step by step —
    `code_file_outline(repo, path)` → `code_symbol_search(query, repo)` (~60 tokens/result) →
    `code_symbol_get(id)` (≤200 lines); `code_symbol_callers/callees(id)`, `code_change_impact(id)`,
-   `code_call_chain(src, dst)` for graph questions. Read/Grep only for literal text (comments,
+   `code_call_chain(src, dst)` for graph questions (through `tool_invoke` when not in your tool
+   list). Read/Grep only for literal text (comments,
    strings, config, non-source files) or after an empty `code_*` result. Empty ≠ stale: run
    `cortexmd index <repo-path>` (or `code_index_repo`) and retry instead of reading whole files.
 3. **Memory.** `memory_recall(query)` when the user refers to earlier work, decisions, people or

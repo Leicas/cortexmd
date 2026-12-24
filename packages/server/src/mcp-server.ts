@@ -9,6 +9,7 @@ import { config } from './config.js';
 import { SERVER_INSTRUCTIONS } from './lib/server-instructions.js';
 import { snapshotTools } from './lib/tool-meta.js';
 import { applyToolProfile, parseToolProfile, type ToolProfile } from './lib/tool-profile.js';
+import { currentSurface } from './lib/tool-surface.js';
 import { registerResources } from './resources.js';
 import { registerPrompts } from './prompts.js';
 
@@ -263,6 +264,7 @@ export function createServer(opts: CreateServerOptions = {}): McpServer {
   // otherwise they stay reachable through tool_search + tool_invoke.
   applyToolProfile(server, profile, withSearchFetch ? SEARCH_FETCH_TOOL_NAMES : [], async () =>
     profile !== 'tiny' && profile !== 'nav' && (await hasInstalledPacks()) ? GUIDANCE_DYNAMIC_TOOLS : [],
+    profile === 'adaptive' ? () => currentSurface().tools : undefined,
   );
 
   return server;

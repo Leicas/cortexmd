@@ -213,7 +213,7 @@ async function collectMcp(server, token) {
   return paths.map((relPath) => ({
     relPath: relPath.replace(/\\/g, '/'),
     read: async () => {
-      const note = await mcpCall(server, token, 'notes_get', { path: relPath });
+      const note = await mcpCall(server, token, 'notes_get', { path: relPath, limit: 1e9 });
       return typeof note === 'string' ? note : note.content ?? '';
     },
   }));

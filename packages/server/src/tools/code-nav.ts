@@ -737,8 +737,8 @@ export function registerCodeIndexRepo(server: McpServer): void {
         // ── Workspace resolution: build pkgName → repo_id map for this repo ──
         await updateImportResolution(repo.id, repo.absolutePath);
 
-        // ── Resolve call edges using cross-repo SQL ──
-        resolveCallEdges();
+        // ── Resolve call edges (this repo + repos importing from it) ──
+        await resolveCallEdges(repo.id);
 
         const total =
           (db.prepare(`SELECT COUNT(*) as c FROM files WHERE repo_id=?`).get(repo.id) as {
@@ -929,7 +929,10 @@ export function registerCodeIngestRepo(server: McpServer): void {
         });
         repoTx();
 
-        // 2. Apply each file via the shared helper, in a single transaction.
+        // 2. Apply each file via the shared helper. Files are committed in short
+        //    transactions with a yield in between, so a large push never holds the
+        //    event loop. Each file is atomic; if the run dies half-way, the next
+        //    push skips the files already stored (same content_hash) and resumes.
         const getFile = db.prepare(
           `SELECT content_hash FROM files WHERE repo_id=? AND relative_path=?`,
         );
@@ -947,60 +950,57 @@ export function registerCodeIngestRepo(server: McpServer): void {
           `UPDATE files SET indexed_at=? WHERE repo_id=? AND relative_path=?`,
         );
 
-        const filesTx = db.transaction(() => {
-          for (const f of files) {
-            seen.add(f.relative_path);
-            const existing = getFile.get(repoId, f.relative_path) as
-              | { content_hash: string }
-              | undefined;
-            const hadFile = !!existing;
+        await forEachSliced(db, files, (f) => {
+          seen.add(f.relative_path);
+          const existing = getFile.get(repoId, f.relative_path) as
+            | { content_hash: string }
+            | undefined;
+          const hadFile = !!existing;
 
-            if (existing && existing.content_hash === f.content_hash) {
-              touchFileSeenAt.run(now, repoId, f.relative_path);
-              unchanged++;
-              continue;
-            }
-
-            applyParseResultToRepo(
-              db,
-              repoId,
-              {
-                relativePath: f.relative_path,
-                language: f.language,
-                contentHash: f.content_hash,
-                sizeBytes: f.size_bytes,
-              },
-              {
-                symbols: f.symbols.map((s) => ({
-                  id: s.id,
-                  name: s.name,
-                  kind: s.kind,
-                  qualifiedName: s.qualified_name,
-                  signature: s.signature,
-                  docstring: s.docstring,
-                  startLine: s.start_line,
-                  endLine: s.end_line,
-                  parentId: s.parent_id,
-                  contentHash: s.content_hash,
-                  bodySimhash: s.body_simhash ?? null,
-                })),
-                calls: f.calls.map((c) => ({
-                  callerId: c.caller_id,
-                  calleeName: c.callee_name,
-                  callLine: c.call_line,
-                })),
-                imports: f.imports.map((i) => ({
-                  importedName: i.imported_name,
-                  sourceModule: i.source_module,
-                })),
-              },
-            );
-
-            if (hadFile) updated++;
-            else added++;
+          if (existing && existing.content_hash === f.content_hash) {
+            touchFileSeenAt.run(now, repoId, f.relative_path);
+            unchanged++;
+            return;
           }
+
+          applyParseResultToRepo(
+            db,
+            repoId,
+            {
+              relativePath: f.relative_path,
+              language: f.language,
+              contentHash: f.content_hash,
+              sizeBytes: f.size_bytes,
+            },
+            {
+              symbols: f.symbols.map((s) => ({
+                id: s.id,
+                name: s.name,
+                kind: s.kind,
+                qualifiedName: s.qualified_name,
+                signature: s.signature,
+                docstring: s.docstring,
+                startLine: s.start_line,
+                endLine: s.end_line,
+                parentId: s.parent_id,
+                contentHash: s.content_hash,
+                bodySimhash: s.body_simhash ?? null,
+              })),
+              calls: f.calls.map((c) => ({
+                callerId: c.caller_id,
+                calleeName: c.callee_name,
+                callLine: c.call_line,
+              })),
+              imports: f.imports.map((i) => ({
+                importedName: i.imported_name,
+                sourceModule: i.source_module,
+              })),
+            },
+          );
+
+          if (hadFile) updated++;
+          else added++;
         });
-        filesTx();
 
         // 3. Optional full-replace prune.
         let removed = 0;
@@ -1032,7 +1032,7 @@ export function registerCodeIngestRepo(server: McpServer): void {
         //    were added, updated, or removed.
         const filesChanged = added + updated + removed;
         if (filesChanged > 0) {
-          resolveCallEdges();
+          await resolveCallEdges(repoId);
         }
 
         // 6. Mirror to vault registry.
@@ -1461,46 +1461,117 @@ function updateImportResolutionFromPayload(
   tx();
 }
 
+/** Longest stretch of synchronous DB work before yielding to other requests. */
+const SLICE_MS = 20;
+
 /**
- * Re-resolve unresolved call edges using cross-repo logic.
- * Allowed callee repos = caller's repo + any repo referenced via file_imports
- * that match the callee_name as imported_name.
+ * Run `fn` over `items` in transactions of at most ~SLICE_MS each, yielding to
+ * the event loop in between. better-sqlite3 is synchronous: one long loop here
+ * stalls every other client of the server (recall, wakeup, hooks) until it ends.
  */
-function resolveCallEdges(): void {
-  const db = getCodeDb();
-  const unresolvedRows = db
-    .prepare(`SELECT rowid as rid, caller_id, callee_name FROM calls WHERE callee_id IS NULL`)
-    .all() as { rid: number; caller_id: string; callee_name: string }[];
-
-  const resolveStmt = db.prepare(`
-    WITH caller_file AS (SELECT s.repo_id, s.relative_path FROM symbols s WHERE s.id=?),
-    allowed_repos AS (
-      SELECT cf.repo_id AS repo_id FROM caller_file cf
-      UNION
-      SELECT fi.resolved_repo AS repo_id
-        FROM file_imports fi, caller_file cf
-        WHERE fi.repo_id = cf.repo_id
-          AND fi.relative_path = cf.relative_path
-          AND fi.imported_name = ?
-          AND fi.resolved_repo IS NOT NULL
-    )
-    SELECT s.id FROM symbols s
-    WHERE s.name = ? AND s.repo_id IN (SELECT repo_id FROM allowed_repos)
-    LIMIT 2
-  `);
-  const updateCalleeId = db.prepare(`UPDATE calls SET callee_id=? WHERE rowid=?`);
-
-  const tx = db.transaction(() => {
-    for (const row of unresolvedRows) {
-      const matches = resolveStmt.all(row.caller_id, row.callee_name, row.callee_name) as {
-        id: string;
-      }[];
-      if (matches.length === 1) {
-        updateCalleeId.run(matches[0].id, row.rid);
-      }
-    }
+async function forEachSliced<T>(
+  db: BetterSqlite3.Database,
+  items: readonly T[],
+  fn: (item: T) => void,
+): Promise<void> {
+  let next = 0;
+  const slice = db.transaction(() => {
+    const until = performance.now() + SLICE_MS;
+    do fn(items[next++]);
+    while (next < items.length && performance.now() < until);
   });
-  tx();
+  while (next < items.length) {
+    slice();
+    if (next < items.length) await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+/**
+ * Resolve the unresolved call edges that a change to `repoId` can affect: those
+ * whose caller lives in that repo, or in a repo importing from it.
+ *
+ * Allowed callee repos = the caller's repo + any repo its file imports the callee
+ * name from. An edge is only resolved when exactly one symbol matches.
+ *
+ * Most edges never resolve (builtins, third-party calls), so this must not walk
+ * the whole table: with 110 repos that was ~360k lookups per changed file push.
+ * Candidates are matched in memory against the symbols of the repos involved.
+ */
+async function resolveCallEdges(repoId: string): Promise<void> {
+  const db = getCodeDb();
+
+  const importers = db
+    .prepare(`SELECT DISTINCT repo_id FROM file_imports WHERE resolved_repo = ? AND repo_id <> ?`)
+    .all(repoId, repoId) as { repo_id: string }[];
+
+  // name → symbol ids, per repo. Loaded once per repo involved.
+  const symbolsByRepo = new Map<string, Map<string, string[]>>();
+  const symbolsStmt = db.prepare(`SELECT id, name FROM symbols WHERE repo_id = ?`);
+  const symbolsOf = (rid: string): Map<string, string[]> => {
+    let byName = symbolsByRepo.get(rid);
+    if (!byName) {
+      byName = new Map();
+      for (const s of symbolsStmt.iterate(rid) as IterableIterator<{ id: string; name: string }>) {
+        const ids = byName.get(s.name);
+        if (ids) ids.push(s.id);
+        else byName.set(s.name, [s.id]);
+      }
+      symbolsByRepo.set(rid, byName);
+    }
+    return byName;
+  };
+
+  const importsStmt = db.prepare(
+    `SELECT relative_path, imported_name, resolved_repo FROM file_imports
+      WHERE repo_id = ? AND resolved_repo IS NOT NULL`,
+  );
+  // CROSS JOIN pins the join order: symbols of the repo first, then their calls.
+  const unresolvedStmt = db.prepare(
+    `SELECT DISTINCT s.relative_path AS path, c.caller_id, c.callee_name
+       FROM symbols s CROSS JOIN calls c ON c.caller_id = s.id
+      WHERE s.repo_id = ? AND c.callee_id IS NULL`,
+  );
+
+  const matches: Array<{ callerId: string; calleeName: string; calleeId: string }> = [];
+  for (const callerRepo of [repoId, ...importers.map((r) => r.repo_id)]) {
+    const own = symbolsOf(callerRepo);
+    const importedFrom = new Map<string, string>();
+    for (const i of importsStmt.all(callerRepo) as Array<{
+      relative_path: string;
+      imported_name: string;
+      resolved_repo: string;
+    }>) {
+      importedFrom.set(`${i.relative_path}\x00${i.imported_name}`, i.resolved_repo);
+    }
+
+    const rows = unresolvedStmt.all(callerRepo) as Array<{
+      path: string;
+      caller_id: string;
+      callee_name: string;
+    }>;
+    for (const row of rows) {
+      const otherRepo = importedFrom.get(`${row.path}\x00${row.callee_name}`);
+      const ownIds = own.get(row.callee_name) ?? [];
+      const otherIds =
+        otherRepo && otherRepo !== callerRepo ? symbolsOf(otherRepo).get(row.callee_name) ?? [] : [];
+      if (ownIds.length + otherIds.length !== 1) continue;
+      matches.push({
+        callerId: row.caller_id,
+        calleeName: row.callee_name,
+        calleeId: ownIds[0] ?? otherIds[0],
+      });
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
+  // Another repo's ingest may run between slices, hence the EXISTS guard (a
+  // vanished callee would violate the foreign key).
+  const update = db.prepare(
+    `UPDATE calls SET callee_id = @calleeId
+      WHERE caller_id = @callerId AND callee_name = @calleeName AND callee_id IS NULL
+        AND EXISTS (SELECT 1 FROM symbols WHERE id = @calleeId)`,
+  );
+  await forEachSliced(db, matches, (m) => { update.run(m); });
 }
 
 // ──────────────────────────── code_symbol_search ────────────────────────────

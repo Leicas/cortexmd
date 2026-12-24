@@ -1,3 +1,5 @@
+import { normalizeObjectSchema } from '@modelcontextprotocol/sdk/server/zod-compat.js';
+import { toJsonSchemaCompat } from '@modelcontextprotocol/sdk/server/zod-json-schema-compat.js';
 import { logger } from './logger.js';
 
 export interface ToolMetaEntry {
@@ -11,62 +13,31 @@ const toolEmbeddings = new Map<string, number[]>();
 let embeddingsBuildPromise: Promise<void> | null = null;
 let embeddingsBuilt = false;
 
-function zodShapeToJsonSchema(shape: Record<string, unknown>): Record<string, unknown> {
+/**
+ * A JSON Schema without the boilerplate every client can do without
+ * (`$schema`, `additionalProperties: false`): ~100 characters per tool.
+ */
+export function compactSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const { $schema: _dialect, additionalProperties, ...rest } = schema;
+  return additionalProperties === undefined || additionalProperties === false ? rest : { ...rest, additionalProperties };
+}
+
+/** The schema tools/list would show for a registered tool (same SDK conversion). */
+function toInputSchema(raw: unknown): Record<string, unknown> {
   try {
-    const properties: Record<string, unknown> = {};
-    const required: string[] = [];
-    for (const [key, raw] of Object.entries(shape)) {
-      const z = raw as { _def?: any; isOptional?: () => boolean; description?: string };
-      const def = z._def ?? {};
-      const typeName = def.typeName as string | undefined;
-      const desc = (def.description as string | undefined) ?? '';
-      const isOpt =
-        typeof z.isOptional === 'function' ? z.isOptional() :
-        typeName === 'ZodOptional' || typeName === 'ZodDefault';
-
-      const prop: Record<string, unknown> = {};
-      let inner = def;
-      let innerName = typeName;
-      if (innerName === 'ZodOptional' || innerName === 'ZodDefault') {
-        inner = inner.innerType?._def ?? inner;
-        innerName = inner.typeName;
-      }
-
-      if (innerName === 'ZodString') prop.type = 'string';
-      else if (innerName === 'ZodNumber') prop.type = 'number';
-      else if (innerName === 'ZodBoolean') prop.type = 'boolean';
-      else if (innerName === 'ZodArray') {
-        prop.type = 'array';
-        const item = inner.type?._def?.typeName;
-        if (item === 'ZodString') prop.items = { type: 'string' };
-        else if (item === 'ZodNumber') prop.items = { type: 'number' };
-        else if (inner.type?._def?.typeName === 'ZodEnum') {
-          prop.items = { type: 'string', enum: inner.type._def.values };
-        }
-      } else if (innerName === 'ZodEnum') {
-        prop.type = 'string';
-        prop.enum = inner.values;
-      } else if (innerName === 'ZodObject') {
-        prop.type = 'object';
-      } else {
-        prop.type = innerName ?? 'unknown';
-      }
-
-      if (desc) prop.description = desc;
-      properties[key] = prop;
-      if (!isOpt) required.push(key);
-    }
-    return {
-      type: 'object',
-      properties,
-      ...(required.length > 0 ? { required } : {}),
-    };
+    const obj = normalizeObjectSchema(raw as Parameters<typeof normalizeObjectSchema>[0]);
+    if (!obj) return { type: 'object' };
+    return compactSchema(toJsonSchemaCompat(obj, { strictUnions: true, pipeStrategy: 'input' }) as Record<string, unknown>);
   } catch (err) {
-    logger.debug('zodShapeToJsonSchema failed', {
-      error: err instanceof Error ? err.message : String(err),
-    });
+    logger.debug('tool schema conversion failed', { error: err instanceof Error ? err.message : String(err) });
     return { type: 'object' };
   }
+}
+
+/** Tokens (~4 chars each) one tool adds to tools/list. */
+export function manifestTokens(name: string): number | undefined {
+  const t = toolsMeta.find((x) => x.name === name);
+  return t ? Math.ceil(JSON.stringify(t).length / 4) : undefined;
 }
 
 /**
@@ -84,12 +55,7 @@ export function snapshotTools(server: unknown): void {
     for (const [name, raw] of Object.entries(reg)) {
       const tool = raw as { description?: string; inputSchema?: unknown };
       const description = tool.description ?? '';
-      let inputSchema: Record<string, unknown> = { type: 'object' };
-      if (tool.inputSchema && typeof tool.inputSchema === 'object') {
-        // SDK stores Zod raw shape under inputSchema. Convert to a JSON-Schema-shaped object.
-        inputSchema = zodShapeToJsonSchema(tool.inputSchema as Record<string, unknown>);
-      }
-      list.push({ name, description, inputSchema });
+      list.push({ name, description, inputSchema: toInputSchema(tool.inputSchema) });
     }
     toolsMeta = list;
     logger.info('Tool registry snapshotted', { count: list.length });

@@ -14,6 +14,7 @@ import { getSessionSnapshots } from '../../index.js';
 import { getOAuthClients } from '../../oauth.js';
 import { getDocMeta, getDocMetaSummary, getCollectionDistribution, getIndexHealth, getRecallGraphStats, getLexicalBackendStatus } from '../../lib/search.js';
 import { getEmbeddingStats, isEmbeddingsReady } from '../../lib/embeddings.js';
+import { getRerankerMetrics } from '../../lib/reranker.js';
 import { getRecentLogs } from '../../lib/logger.js';
 import { wakeUp } from '../../lib/memory-stack.js';
 import { isKgInitialized, kgStats, kgRecentSupersessions, kgAllMentionTriples } from '../../lib/knowledge-graph.js';
@@ -25,6 +26,7 @@ import { config } from '../../config.js';
 import { logger } from '../../lib/logger.js';
 import { computeHealthScore } from './health.js';
 import { computeDerived } from './derive.js';
+import { buildContextPayload } from './context.js';
 import { readLastEvalReport, readEvalHistory } from './eval-report-reader.js';
 import type { RetrievalPayload } from '../payload.types.js';
 import { getOpsHistory } from './ops-history.js';
@@ -63,7 +65,7 @@ export function resetPayloadCaches(): void { ttlCache.clear(); lastKick.clear();
 /** TTLs (ms). Live-ops counters (metrics, sessions, rate limits, logs) are never cached. */
 export const PAYLOAD_TTL = {
   docMeta: 5_000, kg: 10_000, entities: 15_000, dreamHealth: 30_000, eval: 30_000,
-  bridges: 60_000, wakeUp: 60_000, agents: 30_000,
+  bridges: 60_000, context: 10_000, wakeUp: 60_000, agents: 30_000,
 } as const;
 
 // ── Shared snapshot ─────────────────────────────────────────────────────────
@@ -105,11 +107,15 @@ export function buildSsePayload(): Record<string, unknown> {
       avgLatency: m.count > 0 ? Math.round(m.totalLatency / m.count) : 0,
       p95Latency: sorted.length > 0 ? sorted[Math.min(p95Index, sorted.length - 1)] : 0,
       maxLatency: m.maxLatency,
+      samples: sorted.length,
       errors: m.errors,
       lastCalled: m.lastCalled ?? null,
     };
   }
   payload.toolCalls = enriched;
+
+  // Overview → Context panel: what the tools cost their clients.
+  try { payload.context = ttl('context', PAYLOAD_TTL.context, () => buildContextPayload(tc)); } catch { /* non-critical */ }
 
   // Additional data for dashboard tabs
   payload.rateLimits = getRateLimitSnapshot();
@@ -270,6 +276,7 @@ export function buildSsePayload(): Record<string, unknown> {
     model: config.enableReranker ? config.rerankerModel : null,
     baseUrl: config.enableReranker ? config.rerankerBaseUrl : null,
     lastError: llmStatus.lastError,
+    reranker: getRerankerMetrics(),
     recentSuggestions: llmStatus.recentSuggestions.slice(-5),
   };
 

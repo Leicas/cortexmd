@@ -34,6 +34,9 @@ function substringScore(name: string, description: string, query: string): numbe
   return matches / queryTokens.length;
 }
 
+/** Results scoring under this share of the best one are left out. */
+const RELATIVE_CUTOFF = 0.6;
+
 export function register(server: McpServer): void {
   server.tool(
     'tool_search',
@@ -45,8 +48,8 @@ export function register(server: McpServer): void {
       top_k: z
         .number()
         .optional()
-        .default(5)
-        .describe('Max tools (default 5)'),
+        .default(3)
+        .describe('Max tools (default 3)'),
       include_schema: z
         .boolean()
         .optional()
@@ -55,7 +58,7 @@ export function register(server: McpServer): void {
     },
     wrapToolHandler('tool_search', async (params) => {
       const query = String(params.query ?? '').trim();
-      const topK = (params.top_k as number | undefined) ?? 5;
+      const topK = (params.top_k as number | undefined) ?? 3;
       const includeSchema = (params.include_schema as boolean | undefined) ?? true;
 
       const tools = getToolsMeta();
@@ -110,12 +113,13 @@ export function register(server: McpServer): void {
       }
 
       scored.sort((a, b) => b.score - a.score);
-      const top = scored.filter((s) => s.score > 0).slice(0, topK);
+      // Only real contenders: a full schema of an also-ran is wasted context.
+      const cutoff = (scored[0]?.score ?? 0) * RELATIVE_CUTOFF;
+      const top = scored.filter((s) => s.score > 0 && s.score >= cutoff).slice(0, topK);
 
       const results = top.map((s) => ({
         name: s.name,
         description: s.description,
-        score: Math.round(s.score * 10000) / 10000,
         ...(includeSchema ? { inputSchema: s.inputSchema } : {}),
       }));
 
@@ -128,12 +132,7 @@ export function register(server: McpServer): void {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              results,
-              totalRegistered: tools.length,
-              mode,
-              invoke: 'Call any result via tool_invoke({name, arguments}) if it is not in your tool list.',
-            }),
+            text: JSON.stringify({ results, invoke: 'not in your tool list? → tool_invoke({name, arguments})' }),
           },
         ],
       };

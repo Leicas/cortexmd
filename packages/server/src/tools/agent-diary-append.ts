@@ -8,38 +8,37 @@ import { trimWords, DIARY_WORD_LIMIT, DIARY_WORD_LIMIT_TOPIC } from './diary-tri
 export function register(server: McpServer): void {
   server.tool(
     'agent_diary_append',
-    `Append ONE line to the agent diary (Ops/Agent Diaries/<agentName>/YYYY-MM-DD.md): ≤60 words (≤120 for PreCompact handoffs), outcome → open threads → files touched; newlines become " / ". Pass project (repo slug) and machine (hostname, defaults to the "(host)" in agentName) → suffix " · [[Projects/<slug>]] @ [[Machines/<host>]]". silent=true marks an unattended hook write. agentName = the memory_wakeup name, e.g. "Claude Code (<hostname>)". Facts only, no secrets.`,
+    `Append ONE line to the agent diary (Ops/Agent Diaries/<agentName>/YYYY-MM-DD.md): ≤60 words (≤120 for PreCompact handoffs), outcome → open threads → files touched; newlines become " / ". The server appends " · [[Projects/<project>]] @ [[Machines/<machine>]]". Facts only, no secrets.`,
     {
       agentName: z
         .string()
-        .describe('Machine-scoped agent name, e.g. "Claude Code (my-laptop)" (used as directory and diary heading; must match memory_wakeup)'),
+        .describe('e.g. "Claude Code (<hostname>)"; same value as in memory_wakeup'),
       entry: z
         .string()
-        .describe('One line, no newlines: outcome → open threads → files touched. Include [[wiki-links]] to notes.'),
+        .describe('One line, with [[wiki-links]]'),
       topic: z
         .string()
         .optional()
-        .describe('Optional topic prefix shown in bold before the entry text'),
+        .describe('Bold prefix'),
       tags: z
         .array(z.string())
-        .optional()
-        .describe('Tags to append as hashtags to the entry'),
+        .optional(),
       silent: z
         .boolean()
         .optional()
-        .describe('When true, render with a _(silent)_ marker and inject #hook tag. Default false.'),
+        .describe('true = unattended hook write'),
       source: z
         .string()
         .optional()
-        .describe('Source annotation, e.g. "hook:Stop" — appended as _via {source}_'),
+        .describe('e.g. "hook:Stop"'),
       project: z
         .string()
         .optional()
-        .describe('Project slug the agent is working on (git repo name, e.g. "cortexmd") — rendered as [[Projects/<slug>]]'),
+        .describe('Repo slug'),
       machine: z
         .string()
         .optional()
-        .describe('Machine the agent runs on (hostname, e.g. "Ao") — rendered as [[Machines/<id>]]. Defaults to the "(host)" in agentName.'),
+        .describe('Hostname; defaults to the "(host)" in agentName'),
     },
     wrapToolHandler('agent_diary_append', async (params) => {
       const agentName = (params.agentName as string).trim();

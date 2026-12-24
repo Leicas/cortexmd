@@ -419,6 +419,8 @@ tbody tr:last-child td{border-bottom:none}
 .cat-row .cat-label{width:100px;text-align:right;color:var(--text-dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:0}
 .cat-row .cat-bar-wrap{flex:1;height:18px;background:var(--line-faint);border-radius:4px;overflow:hidden}
 .cat-row .cat-bar{height:100%;border-radius:4px;transition:width .3s;display:flex;align-items:center;padding-left:.4rem;font:600 var(--fs-xs)/1 var(--mono);color:#0a0c12;min-width:0}
+.cat-row .ctx-label{width:170px;font-family:var(--mono);font-size:var(--fs-xs)}
+.cat-row .ctx-num{width:130px;text-align:right;flex-shrink:0;color:var(--text);font-size:var(--fs-xs);font-feature-settings:var(--num)}
 .cat-row .cat-count{width:32px;text-align:right;font-family:var(--mono);font-size:var(--fs-sm);color:var(--text);flex-shrink:0;font-feature-settings:var(--num)}
 
 /* ────────────────────────── Search feed ────────────────────────── */

@@ -1,5 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { recordToolCall } from '../lib/metrics.js';
+import { recordToolUse, runAsInvoked } from '../lib/tool-usage.js';
 
 /**
  * `tool_invoke(name, arguments)` — generic dispatcher for tools the active
@@ -48,10 +50,14 @@ export function register(server: McpServer): void {
       if (typeof callTool !== 'function') {
         return errorResult('tool_invoke: dispatcher unavailable (MCP SDK internals changed)');
       }
-      const result = await callTool(
+      const start = Date.now();
+      const result = await runAsInvoked(() => callTool(
         { method: 'tools/call', params: { name, arguments: params.arguments ?? {} } },
         extra,
-      );
+      ));
+      // The target records its own output; this only shows the dispatcher is used.
+      recordToolCall(SELF, Date.now() - start);
+      recordToolUse(SELF, { outChars: 0 });
       return result as { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
     },
   );

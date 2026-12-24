@@ -51,6 +51,13 @@ describe('/health', () => {
     expect(body.sessions).toHaveProperty('maxActive');
   });
 
+  it('/dashboard/api/health gives the detail behind the dashboard sign-in only', async () => {
+    const anon = await fetch(`${base}/dashboard/api/health`, { redirect: 'manual', headers: { Accept: 'application/json' } });
+    expect(anon.ok).toBe(false);
+    const res = await fetch(`${base}/dashboard/api/health`, { headers: { Authorization: `Bearer ${config.apiKey}` } });
+    expect(await res.json()).toMatchObject({ version: config.appVersion, heap: { usedMb: expect.any(Number) }, sessions: { maxActive: expect.any(Number) } });
+  });
+
   it('reports `indexing` while the boot index build runs, `ok` once ready', async () => {
     setIndexState('indexing');
     expect((await (await fetch(`${base}/health`)).json()).status).toBe('indexing');

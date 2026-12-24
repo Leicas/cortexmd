@@ -210,7 +210,7 @@ https://geminicli.com/docs/hooks/ · https://geminicli.com/docs/tools/mcp-server
   Connectors (developer mode); API → your agent code.
 - **Diary name**: `"ChatGPT"` (connector) / none (Custom GPT: no diary route over REST).
 - **`search` / `fetch` (connectors, deep research)**: start the server with
-  `TOOL_PROFILE=chatgpt` (the default `standard` tools plus `search` and `fetch`), or set
+  `TOOL_PROFILE=chatgpt` (the 18 `standard` tools plus `search` and `fetch`), or set
   `CHATGPT_SEARCH_FETCH=true` to add the pair to any profile. `search(query)` runs the same
   ranking as `memory_recall` over memories and notes and returns
   `{"results":[{"id","title","url"}]}`. The `id` is the vault path and the `url` is an

@@ -91,7 +91,7 @@ export function renderIntelligenceTab(): string {
       <div class="card-sub" style="margin-top:.25rem">Model <span class="mono" id="llmModel">—</span></div>
       <div class="card-sub mono" id="llmUrl" style="word-break:break-all;color:var(--text-faint)"></div>
       <div id="llmError" class="state-error" role="alert" style="display:none;margin-top:.5rem"></div>
-      <div style="margin-top:.75rem">
+      <div id="llmSuggestionsBox" style="margin-top:.75rem;display:none">
         <div class="card-label">Recent LLM Suggestions</div>
         <div id="llmSuggestions" style="margin-top:.4rem;max-height:160px;overflow-y:auto">
           <span class="empty-msg">No LLM suggestions yet. Run a dream cycle with LLM consolidation enabled.</span>
@@ -101,8 +101,9 @@ export function renderIntelligenceTab(): string {
   </div>`;
 
   // ── Band 3 — DREAM FINDINGS: recommendations / themes / orphans (3-up) ─────
+  // Hidden until a dream cycle has run (intelligence.js).
   const findings = `
-  <div class="grid">
+  <div class="grid" id="dreamFindings" style="display:none">
     <div class="col-4 card">
       ${sectionHead('AI Recommendations', `<span id="recsCount" class="card-sub" style="margin-top:0"></span>`)}
       <div id="aiRecommendations" style="max-height:340px;overflow-y:auto">
@@ -202,7 +203,7 @@ export function renderIntelligenceTab(): string {
   <details class="section">
     <summary>History &amp; Agents</summary>
     <div class="grid">
-      <div class="col-7 card">
+      <div class="col-7 card" id="dreamHistoryCard">
         <div class="section-title">Dream History</div>
         <div class="chart-wrap">
           <svg id="chartDreamHealth" viewBox="0 0 600 140" preserveAspectRatio="none" role="img" aria-label="Chart (no data yet)" data-auto-label></svg>

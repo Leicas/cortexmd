@@ -13,7 +13,7 @@ hook fires twice.
 | SessionStart | `code_nav_hint_hook.mjs` | code-nav status line (`code_*` before Read/Grep) + background auto-index of the repo |
 | SessionStart | `wakeup_directive_hook.mjs` | asks for one `memory_wakeup(agentName="Claude Code (<hostname>)")` — skipped on resume, `preset="tiny"` after compaction |
 | UserPromptSubmit | `userprompt_hook.mjs` | one "📌 cortexmd recall" block (vault data, may be empty) + capture of explicit "remember that / from now on" statements |
-| PreToolUse `Bash` | `cortexmd rewrite --hook` | `grep/cat/head/tail` on indexed repos rewritten to code-nav |
+| PreToolUse `Bash` | `cortexmd rewrite --hook` | `cat` of one large indexed source file prints its outline |
 | PreToolUse `Read\|Grep` | `code_nav_pretool_hook.mjs` | one code-nav suggestion per file/pattern per session (never blocks) |
 | PostToolUse `Bash` | `posttooluse_hook.mjs` (async) | high-signal commands (`git commit`, `docker compose`, `systemctl`, …) stored as observations |
 | Stop | `diary_stop_hook.mjs` | every 5th Stop of a session: asks for a one-line silent `agent_diary_append` |

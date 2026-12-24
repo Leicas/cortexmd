@@ -1,5 +1,7 @@
 import { saveMetrics, loadMetrics } from './persistence.js';
 import { logger } from './logger.js';
+import { exportToolUsage, importToolUsage } from './tool-usage.js';
+import { STANDARD_TOOLS } from './tool-profile.js';
 import {
   getCodeNavSavings,
   restoreCodeNavSavings,
@@ -96,6 +98,8 @@ export interface MetricsSnapshot {
   totalRequests: number;
   requestsByCategory: RequestsByCategory;
   errorResponses: number;
+  /** Non-health requests and error responses of the last `minutes` minutes (this process only). */
+  recentErrorWindow: { minutes: number; requests: number; errors: number };
   activeSessionsCount: number;
   toolCalls: Record<string, ToolMetrics>;
   /**
@@ -217,6 +221,33 @@ let indexedNotes = 0;
 let lastIndexRebuild = 0;
 let errorResponses = 0;
 
+// Per-minute buckets behind the "last hour" error rate. The all-time counters
+// survive restarts, so one bad day would otherwise colour the rate for months.
+const ERROR_WINDOW_MIN = 60;
+const errorBuckets: Array<{ minute: number; requests: number; errors: number }> = [];
+
+function errorBucket(): { minute: number; requests: number; errors: number } {
+  const minute = Math.floor(Date.now() / 60_000);
+  let b = errorBuckets[errorBuckets.length - 1];
+  if (!b || b.minute !== minute) {
+    b = { minute, requests: 0, errors: 0 };
+    errorBuckets.push(b);
+    if (errorBuckets.length > ERROR_WINDOW_MIN) errorBuckets.shift();
+  }
+  return b;
+}
+
+function recentErrorWindow(): MetricsSnapshot['recentErrorWindow'] {
+  const oldest = Math.floor(Date.now() / 60_000) - ERROR_WINDOW_MIN;
+  let requests = 0, errors = 0;
+  for (const b of errorBuckets) {
+    if (b.minute <= oldest) continue;
+    requests += b.requests;
+    errors += b.errors;
+  }
+  return { minutes: ERROR_WINDOW_MIN, requests, errors };
+}
+
 const requestsByCategory: RequestsByCategory = {
   health: 0,
   mcp: 0,
@@ -290,6 +321,7 @@ export function getMetrics(): MetricsSnapshot {
     totalRequests,
     requestsByCategory: { ...requestsByCategory },
     errorResponses,
+    recentErrorWindow: recentErrorWindow(),
     activeSessionsCount,
     toolCalls: { ...toolCalls },
     toolBaselines: { ...toolBaselines },
@@ -390,16 +422,19 @@ export function recordToolCallDetailed(toolName: string, durationMs: number, err
 export function recordCategorizedRequest(category: RequestCategory): void {
   totalRequests++;
   requestsByCategory[category]++;
+  if (category !== 'health') errorBucket().requests++;
   if (category === 'mcp') {
     requestTimestamps.push(Date.now());
   }
 }
 
 /**
- * Record an error response (status >= 400).
+ * Record an error response (status >= 400). Health checks are left out of the
+ * recent window, like their requests.
  */
-export function recordErrorResponse(): void {
+export function recordErrorResponse(category?: RequestCategory): void {
   errorResponses++;
+  if (category !== 'health') errorBucket().errors++;
 }
 
 /**
@@ -689,6 +724,7 @@ interface PersistedMetrics {
   /** Compact per-tool baseline rollups (bounded, no latency arrays). */
   toolRollups?: Record<string, Partial<ToolRollup>>;
   codeNavSavings?: unknown;
+  toolUsage?: unknown;
 }
 
 /**
@@ -744,6 +780,10 @@ export function initMetricsFromDisk(dataDir: string): void {
         }
       }
     }
+    const lastCalls = Object.values(toolCalls).map((t) => t.lastCalled ?? 0).filter((t) => t > 0);
+    importToolUsage(persisted.toolUsage, lastCalls.length > 0
+      ? { since: Math.min(...lastCalls), advertised: STANDARD_TOOLS } : undefined);
+
     if (persisted.codeNavSavings) {
       restoreCodeNavSavings(persisted.codeNavSavings);
     }
@@ -786,6 +826,7 @@ export function getMetricsForPersistence(): object {
     toolCalls: persistedToolCalls,
     toolRollups: persistedRollups,
     codeNavSavings: getCodeNavSavingsForPersistence(),
+    toolUsage: exportToolUsage(),
     savedAt: Date.now(),
   };
 }

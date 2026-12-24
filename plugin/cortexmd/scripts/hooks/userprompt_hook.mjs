@@ -3,8 +3,8 @@
 // explicit "remember that / from now on" statements.
 //
 // On every user prompt:
-//   1. Clean the prompt: drop <private>…</private>, fenced code blocks and
-//      quoted lines; normalise accents (NFD, diacritics stripped).
+//   1. Clean the prompt: drop <private>…</private>, fenced code blocks,
+//      quoted lines and a leading slash-command name; normalise accents (NFD, diacritics stripped).
 //   2. Skip trivial prompts (<20 chars, "ok"/"merci"…, or containing #skip).
 //   3. Capture at most ONE explicit trigger statement ("remember that …",
 //      "rappelle-toi …", "from now on …", sentence-initial "always/never …")
@@ -44,6 +44,8 @@ function cleanPrompt(raw) {
     .replace(/<private>[\s\S]*?<\/private>/gi, ' ')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/^[ \t]*>.*$/gm, ' ')
+    // The name of a slash command ("/goal …") says nothing about its subject.
+    .replace(/^\s*\/[\w:-]+(?=\s|$)/, ' ')
     .normalize('NFD')
     .replace(/[̀-ͯ]/g, '')
     .replace(/[ \t]+/g, ' ')

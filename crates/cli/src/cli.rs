@@ -586,6 +586,10 @@ pub struct CodeOutlineArgs {
     /// File path relative to the repo root.
     #[arg(long)]
     pub path: String,
+    /// Print this local file instead when the server has no outline for it or
+    /// does not answer (`cat` rewritten by the Bash hook).
+    #[arg(long, value_name = "FILE")]
+    pub or_cat: Option<String>,
     /// MCP server base URL (default: $MCP_URL or persisted config).
     #[arg(long, env = "MCP_URL")]
     pub server: Option<String>,

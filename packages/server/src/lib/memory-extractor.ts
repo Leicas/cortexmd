@@ -269,14 +269,15 @@ export function extractMemories(exchanges: Exchange[]): ExtractedMemory[] {
 // ---------------------------------------------------------------------------
 
 /**
- * High-precision typed predicates. `runs_on`, `version_is`, `owned_by` and
+ * High-precision typed predicates. `version_is`, `owned_by` and
  * `located_at` are single-valued (a newer value supersedes the older one —
- * see bitemporal.ts SINGLE_VALUED); `depends_on` is multi-valued;
+ * see bitemporal.ts SINGLE_VALUED); `runs_on` and `depends_on` are
+ * multi-valued (a model runs on a container AND on the CPU at the same time);
  * `replaced_by` records a replacement edge.
  */
 export const TYPED_PREDICATES = ['runs_on', 'depends_on', 'replaced_by', 'version_is', 'owned_by', 'located_at'] as const;
 export type TypedPredicate = (typeof TYPED_PREDICATES)[number];
-export const SINGLE_VALUED_TYPED: ReadonlySet<TypedPredicate> = new Set<TypedPredicate>(['runs_on', 'version_is', 'owned_by', 'located_at']);
+export const SINGLE_VALUED_TYPED: ReadonlySet<TypedPredicate> = new Set<TypedPredicate>(['version_is', 'owned_by', 'located_at']);
 
 export interface TypedFact {
   subject: string;

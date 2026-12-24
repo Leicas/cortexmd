@@ -7,7 +7,7 @@ import { indexNote, searchNotes, getDocMeta } from '../lib/search.js';
 import { updateGraphForNote } from '../lib/graph.js';
 import { wrapToolHandler } from '../lib/tool-wrapper.js';
 import { sanitizeContent } from '../lib/sanitize.js';
-import { findSimilarNotes } from '../lib/similar-notes.js';
+import { findSimilarNotes, similarForResponse } from '../lib/similar-notes.js';
 import { autoLinkEntities, repairWikilinks, selectAutoRelated, seedEntityKg } from '../lib/auto-link.js';
 import { isEmbeddingsReady, checkSemanticDuplicate } from '../lib/embeddings.js';
 import { extractPreferences, DetectedPreference } from '../lib/preference-detector.js';
@@ -88,16 +88,16 @@ function levenshteinDistance(a: string, b: string): number {
 export function register(server: McpServer): void {
   server.tool(
     "memory_store",
-    `Store one durable memory (fact, decision, observation, plan, preference…) with auto-categorization, dedup and entity extraction. Not for editing notes (notes_upsert) or session logs (agent_diary_append). Embed [[wiki-links]] to people/projects/concepts — linked memories rank higher in recall. Optional agent/machine/project record provenance.`,
+    `Store one durable memory (fact, decision, observation, plan, preference…) with auto-categorization, dedup and entity extraction. Not for editing notes (notes_upsert) or session logs (agent_diary_append). Embed [[wiki-links]] to people/projects/concepts — linked memories rank higher in recall. agent/machine/project record provenance.`,
     {
-      content: z.string().describe("Memory content in markdown. Embed [[wiki-links]] to people, projects, and concepts mentioned in this memory"),
+      content: z.string().describe("Markdown, one fact, with [[wiki-links]]"),
       category: z
         .enum(CATEGORIES)
         .optional()
-        .describe("Memory category — auto-detected from content if omitted"),
-      title: z.string().optional().describe("Memory title — auto-generated from first sentence if omitted"),
-      tags: z.array(z.string()).optional().describe("Tags for the memory"),
-      relatedPaths: z.array(z.string()).optional().describe("Vault paths to link as related notes — generates [[wiki-links]] in frontmatter and a Related section in the body"),
+        .describe("Auto-detected if omitted"),
+      title: z.string().optional().describe("Defaults to the first sentence"),
+      tags: z.array(z.string()).optional(),
+      relatedPaths: z.array(z.string()).optional().describe("Vault paths to link in a Related section"),
       context: z
         .object({
           conversationId: z.string().optional(),
@@ -105,19 +105,18 @@ export function register(server: McpServer): void {
           trigger: z.string().optional(),
         })
         .optional()
-        .describe("Context metadata about how this memory was created"),
+        .describe("How this memory was created"),
       importance: z
         .enum(['low', 'medium', 'high', 'critical'])
         .optional()
-        .default('medium')
-        .describe("Importance level of this memory"),
+        .default('medium'),
       skipDedupe: z
         .boolean()
         .optional()
-        .describe("Skip semantic duplicate detection. Use when you know the content is unique or want to force storage"),
-      agent: z.string().optional().describe('Agent name, e.g. "Claude Code (<hostname>)" (defaults to the MCP client name)'),
-      machine: z.string().optional().describe('Machine id (hostname)'),
-      project: z.string().optional().describe('Project slug (git repo name, as in [[Projects/<slug>]])'),
+        .describe("Store even if a near-duplicate exists"),
+      agent: z.string().optional().describe('e.g. "Claude Code (<hostname>)"; defaults to the client name'),
+      machine: z.string().optional().describe('Hostname'),
+      project: z.string().optional().describe('Repo slug, as in [[Projects/<slug>]]'),
     },
     wrapToolHandler("memory_store", async (params) => {
       // Provenance for the dashboard Memories filters. `client` (and the agent
@@ -307,7 +306,7 @@ export function register(server: McpServer): void {
       // `## Related (auto)` backlinks. Computed before the body is built so the
       // links land in the note itself and become real graph edges; the same
       // result is reused for the response payload below.
-      const { similarNotes, suggestion: similarSuggestion } = await findSimilarNotes(content, notePath);
+      const { similarNotes } = await findSimilarNotes(content, notePath);
       const autoRelated = isEmailCapture ? [] : selectAutoRelated(similarNotes);
 
       // Build frontmatter
@@ -482,7 +481,7 @@ export function register(server: McpServer): void {
         }
       }
 
-      // (similarNotes / similarSuggestion were computed earlier, before the body
+      // (similarNotes were computed earlier, before the body
       // was built, so the similarity backlinks could be embedded in the note.)
 
       // Phase 9: Extract and auto-store preferences
@@ -583,8 +582,7 @@ export function register(server: McpServer): void {
         responseData.consolidation_suggested = consolidation_suggested;
       }
       if (similarNotes.length > 0) {
-        responseData.similarNotes = similarNotes;
-        responseData.suggestion = similarSuggestion;
+        responseData.similarNotes = similarForResponse(similarNotes);
       }
       if (storedPrefPaths.length > 0) {
         responseData.extractedPreferences = storedPrefPaths;
@@ -602,9 +600,6 @@ export function register(server: McpServer): void {
           : '') +
         (consolidation_suggested
           ? `\n⚠ Consolidation suggested: ${consolidation_suggested.paths.length} memories share tags [${consolidation_suggested.commonTags.join(', ')}]`
-          : '') +
-        (similarNotes.length > 0
-          ? `\n📎 ${similarSuggestion}`
           : '') +
         (storedPrefPaths.length > 0
           ? `\n🔖 Auto-extracted ${storedPrefPaths.length} preference(s): ${storedPrefPaths.join(', ')}`

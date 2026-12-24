@@ -1,9 +1,21 @@
-//! Bash-command rewrite engine — token-savior parity with rtk's `rtk rewrite`.
+//! Bash-command rewrite engine: `cat <large source file>` → its outline.
 //!
-//! Reads a shell command on stdin or argv, classifies each operator-split
-//! segment against a small pattern registry, and emits the rewritten command
-//! when a code-nav equivalent exists. Modeled on `rtk/src/discover/registry.rs`
-//! but specialized for code-nav rather than output filtering.
+//! Reads a shell command on stdin or argv and emits a code-nav equivalent when
+//! there is one. A rewrite replaces what the agent asked for without it
+//! knowing, so the rule is narrow on purpose:
+//!
+//! - the WHOLE command is one plain `cat FILE` / `bat FILE`. No pipe, redirect,
+//!   `&&`, `;`, variable or glob: the consumer of the output (or of the
+//!   auto-allow that comes with a rewrite) would get something else;
+//! - FILE is a source file of at least MIN_REWRITE_BYTES inside a registered
+//!   repo on THIS machine (paths come from a 60-second-TTL JSON cache of
+//!   `/api/code-repo-list` at `${config_dir}/cortexmd/repo-paths.json`);
+//! - `code-outline --or-cat` prints the file itself when it is not indexed or
+//!   the server does not answer.
+//!
+//! `grep`/`rg` are never rewritten: symbol search does not see usages, strings
+//! or comments, so "no result" would be a false answer. `head`/`tail` already
+//! bound their output.
 //!
 //! # Exit-code contract (matches rtk-rewrite.sh)
 //!
@@ -13,24 +25,6 @@
 //! | 1    | (none) | No equivalent — pass through unchanged              |
 //! | 2    | (none) | Deny rule matched — pass through (native deny wins) |
 //! | 3    | Cmd    | Ask rule — rewrite but let agent prompt user        |
-//!
-//! # First-cut rule set
-//!
-//! All rules are gated on the target path being inside a registered repo on
-//! THIS machine. Repo paths come from a 60-second-TTL JSON cache of
-//! `/api/code-repo-list` at `${config_dir}/cortexmd/repo-paths.json`.
-//!
-//! - `cat | head | tail | bat <file>` on indexed source → `cortexmd
-//!   code-outline --repo SLUG --path PATH`
-//! - `grep | rg <pattern> [<path>]` (cwd or arg path inside indexed repo,
-//!   pattern looks like a symbol — alphanumeric + underscore, ≥3 chars) →
-//!   `cortexmd code-search --query PATTERN --repo SLUG`
-//!
-//! # Compound commands
-//!
-//! Splits on `&&`, `||`, `;`, `|`. Each segment is rewritten independently
-//! EXCEPT the right side of a pipe (the consumer of the previous segment's
-//! output — its input format must remain raw). This mirrors rtk's behavior.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -50,6 +44,9 @@ const SOURCE_EXTS: &[&str] = &[
 ];
 
 const REWRITE_BIN: &str = "cortexmd";
+
+/// Smaller files are cheaper to read than to outline and then fetch (~4k tokens).
+const MIN_REWRITE_BYTES: u64 = 16 * 1024;
 
 /// Cached subset of `/api/code-repo-list` — just what we need for path lookup.
 #[derive(Debug, Serialize, Deserialize)]
@@ -115,6 +112,15 @@ fn compute_rewrite(cmd_input: &str, explain: bool) -> RewriteOutcome {
         return RewriteOutcome::None;
     }
 
+    // Decide on the text alone first: nearly every command stops here, without
+    // touching the repo list (disk, sometimes network).
+    let Some(tokens) = simple_command(cmd_input) else {
+        return RewriteOutcome::None;
+    };
+    if !matches!(tokens[0].as_str(), "cat" | "bat") {
+        return RewriteOutcome::None;
+    }
+
     let repos = match load_repo_paths() {
         Ok(r) => r,
         Err(e) => {
@@ -125,42 +131,20 @@ fn compute_rewrite(cmd_input: &str, explain: bool) -> RewriteOutcome {
         }
     };
 
-    let segments = split_on_operators(cmd_input);
-    let mut out_segments: Vec<String> = Vec::with_capacity(segments.len());
-    let mut any_rewrite = false;
-
-    for (i, seg) in segments.iter().enumerate() {
-        // Pipe consumer (right side of `|`) — never rewritten. Its input
-        // format must remain raw for the consumer.
-        let is_pipe_consumer = i > 0 && segments[i - 1].sep_after.as_deref() == Some("|");
-        let body = seg.body.trim();
-        let rewritten = if is_pipe_consumer {
-            None
-        } else {
-            classify_and_rewrite(body, &repos, explain)
-        };
-        if let Some(new_body) = rewritten {
-            any_rewrite = true;
-            out_segments.push(new_body);
-        } else {
-            out_segments.push(seg.body.clone());
+    match rewrite_file_view(&tokens, &repos) {
+        Some(r) => {
+            if explain {
+                eprintln!("[cortexmd rewrite] {} → {}", cmd_input.trim(), r);
+            }
+            RewriteOutcome::Rewrite(r)
+        }
+        None => {
+            if explain {
+                eprintln!("[cortexmd rewrite] no rule for: {}", cmd_input.trim());
+            }
+            RewriteOutcome::None
         }
     }
-
-    if !any_rewrite {
-        return RewriteOutcome::None;
-    }
-
-    let mut out = String::new();
-    for (i, seg) in segments.iter().enumerate() {
-        out.push_str(out_segments[i].trim());
-        if let Some(sep) = &seg.sep_after {
-            out.push(' ');
-            out.push_str(sep);
-            out.push(' ');
-        }
-    }
-    RewriteOutcome::Rewrite(out.trim().to_string())
 }
 
 /// Hook-mode: read PreToolUse JSON event from stdin, run rewrite, emit
@@ -230,299 +214,84 @@ fn read_command(args: &RewriteArgs) -> Result<String> {
     }
 }
 
-#[derive(Debug)]
-struct Segment {
-    body: String,
-    sep_after: Option<String>,
-}
-
-/// Split a shell command on top-level operators (`&&`, `||`, `;`, `|`),
-/// quote-aware. Returns segments + the separator that followed each one
-/// (None on the last segment). Does not handle subshells/heredocs.
-fn split_on_operators(cmd: &str) -> Vec<Segment> {
-    let mut segs: Vec<Segment> = Vec::new();
+/// The words of `cmd` when it is one plain command, None when the shell would do
+/// anything beyond running it: operators, redirects, substitutions, globs,
+/// escapes, comments, several lines, a leading assignment.
+fn simple_command(cmd: &str) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
-    let bytes = cmd.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-
-        // Toggle quote state.
-        if let Some(q) = quote {
-            cur.push(b as char);
-            if b == q && (i == 0 || bytes[i - 1] != b'\\') {
-                quote = None;
-            }
-            i += 1;
-            continue;
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for c in cmd.trim().chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') if matches!(c, '$' | '`' | '\\' | '!') => return None,
+            Some(_) => cur.push(c),
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                ' ' | '\t' => {
+                    if in_word {
+                        out.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                '|' | '&' | ';' | '<' | '>' | '(' | ')' | '{' | '}' | '[' | ']' | '$' | '`' | '*'
+                | '?' | '~' | '!' | '#' | '\\' | '\n' | '\r' => return None,
+                _ => {
+                    cur.push(c);
+                    in_word = true;
+                }
+            },
         }
-        if b == b'"' || b == b'\'' || b == b'`' {
-            quote = Some(b);
-            cur.push(b as char);
-            i += 1;
-            continue;
-        }
-
-        // Two-char operators: && ||
-        if i + 1 < bytes.len() {
-            let two = &bytes[i..i + 2];
-            if two == b"&&" || two == b"||" {
-                let sep = std::str::from_utf8(two).unwrap().to_string();
-                segs.push(Segment {
-                    body: std::mem::take(&mut cur),
-                    sep_after: Some(sep),
-                });
-                i += 2;
-                continue;
-            }
-        }
-        // Single-char operators: ; |  (skip & for background — not interesting)
-        if b == b';' || b == b'|' {
-            let sep = (b as char).to_string();
-            segs.push(Segment {
-                body: std::mem::take(&mut cur),
-                sep_after: Some(sep),
-            });
-            i += 1;
-            continue;
-        }
-
-        cur.push(b as char);
-        i += 1;
     }
-
-    if !cur.is_empty() {
-        segs.push(Segment {
-            body: cur,
-            sep_after: None,
-        });
-    }
-    segs
-}
-
-/// Try to rewrite a single segment. Returns the rewritten command on hit.
-fn classify_and_rewrite(
-    seg: &str,
-    repos: &[CachedRepo],
-    explain: bool,
-) -> Option<String> {
-    let tokens = shell_tokenize(seg);
-    if tokens.is_empty() {
+    if quote.is_some() {
         return None;
     }
-
-    // Strip env-prefix (FOO=bar cmd ...) — TODO if needed; for now just check
-    // leading non-assignment token.
-    let first_real_idx = tokens.iter().position(|t| !is_env_assign(t))?;
-    let rest = &tokens[first_real_idx..];
-    let cmd0 = rest[0].as_str();
-
-    let result = match cmd0 {
-        "cat" | "bat" => rewrite_file_view(rest, repos),
-        "head" | "tail" => rewrite_head_tail(rest, repos),
-        "grep" | "rg" | "ag" | "ack" => rewrite_grep_like(rest, repos),
-        _ => None,
-    };
-
-    if explain {
-        match &result {
-            Some(r) => eprintln!("[cortexmd rewrite] {} → {}", seg.trim(), r),
-            None => eprintln!("[cortexmd rewrite] no rule for: {}", seg.trim()),
-        }
-    }
-    result
-}
-
-fn is_env_assign(t: &str) -> bool {
-    let bytes = t.as_bytes();
-    if bytes.is_empty() || !bytes[0].is_ascii_uppercase() {
-        return false;
-    }
-    let eq = match t.find('=') {
-        Some(p) => p,
-        None => return false,
-    };
-    bytes[..eq]
-        .iter()
-        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
-}
-
-/// Cheap shell tokenizer — splits on whitespace, respects quotes, strips them.
-fn shell_tokenize(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q && (i == 0 || bytes[i - 1] != b'\\') {
-                quote = None;
-            } else {
-                cur.push(b as char);
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if (b as char).is_whitespace() {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-            i += 1;
-            continue;
-        }
-        cur.push(b as char);
-        i += 1;
-    }
-    if !cur.is_empty() {
+    if in_word {
         out.push(cur);
     }
-    out
-}
-
-/// `cat foo.ts` → outline rewrite if `foo.ts` is in an indexed repo.
-fn rewrite_file_view(rest: &[String], repos: &[CachedRepo]) -> Option<String> {
-    // Skip flags like `-n` (cat) or `--paging=never` (bat) — first non-flag
-    // token is the file.
-    let file_arg = rest.iter().skip(1).find(|t| !t.starts_with('-'))?;
-    let (slug, rel) = match_indexed_path(file_arg, repos)?;
-    if !is_source_path(&rel) {
+    if out.is_empty() || out[0].contains('=') {
         return None;
     }
-    Some(format!(
-        "{} code-outline --repo {} --path {}",
-        REWRITE_BIN,
-        shell_escape(&slug),
-        shell_escape(&rel),
-    ))
+    Some(out)
 }
 
-/// `head -n 50 foo.ts` / `head foo.ts` / `tail -F foo.log` — we only rewrite
-/// when the file is indexed source. The line-count flag is dropped (outline
-/// returns symbols, not lines).
-fn rewrite_head_tail(rest: &[String], repos: &[CachedRepo]) -> Option<String> {
-    // Skip flags + their values where appropriate.
-    let mut iter = rest.iter().skip(1).peekable();
+/// `cat foo.ts` → outline rewrite if `foo.ts` is a large source file of an
+/// indexed repo. Exactly one file, and no flag that shapes the output.
+fn rewrite_file_view(rest: &[String], repos: &[CachedRepo]) -> Option<String> {
     let mut file_arg: Option<&String> = None;
-    while let Some(t) = iter.next() {
-        // Two-token flags taking a value: -n N, --lines N
-        if t == "-n" || t == "--lines" {
-            iter.next();
-            continue;
+    for t in rest.iter().skip(1) {
+        match t.as_str() {
+            "-n" | "-p" | "--plain" | "--paging=never" => continue,
+            f if f.starts_with('-') => return None,
+            _ if file_arg.is_some() => return None,
+            _ => file_arg = Some(t),
         }
-        // --lines=N
-        if t.starts_with("--") {
-            continue;
-        }
-        // Other one-token short flags (-c, -F, -50 numeric, -n50 embedded).
-        if t.starts_with('-') {
-            continue;
-        }
-        file_arg = Some(t);
-        break;
     }
     let file_arg = file_arg?;
+    // It goes back into a shell command: only characters that need no escaping
+    // beyond double quotes.
+    if !file_arg.chars().all(|c| c.is_alphanumeric() || " _-./:@+,".contains(c)) {
+        return None;
+    }
     let (slug, rel) = match_indexed_path(file_arg, repos)?;
     if !is_source_path(&rel) {
         return None;
     }
+    let meta = std::fs::metadata(file_arg).ok()?;
+    if !meta.is_file() || meta.len() < MIN_REWRITE_BYTES {
+        return None;
+    }
     Some(format!(
-        "{} code-outline --repo {} --path {}",
+        "{} code-outline --repo {} --path {} --or-cat {}",
         REWRITE_BIN,
         shell_escape(&slug),
         shell_escape(&rel),
+        shell_escape(file_arg),
     ))
-}
-
-/// `grep PATTERN PATH` / `rg PATTERN PATH` — only rewrite when the pattern is
-/// symbol-shaped (alnum + underscores, ≥3 chars) AND the path lives inside
-/// an indexed repo. Regex-looking patterns and free-text searches are left
-/// alone — `grep` stays right for those.
-fn rewrite_grep_like(rest: &[String], repos: &[CachedRepo]) -> Option<String> {
-    let mut pattern: Option<&str> = None;
-    let mut path_arg: Option<&str> = None;
-
-    let mut iter = rest.iter().skip(1).peekable();
-    while let Some(t) = iter.next() {
-        if t.starts_with('-') {
-            // Skip flags. -e takes a value (the pattern).
-            if t == "-e" || t == "--regexp" {
-                if let Some(v) = iter.next() {
-                    pattern = Some(v);
-                }
-                continue;
-            }
-            if t == "-t" || t == "--type" || t == "-g" || t == "--glob" {
-                iter.next();
-                continue;
-            }
-            // -A 5 / -B 5 / -C 5 numeric flags
-            if matches!(t.as_str(), "-A" | "-B" | "-C") {
-                iter.next();
-                continue;
-            }
-            continue;
-        }
-        if pattern.is_none() {
-            pattern = Some(t);
-        } else if path_arg.is_none() {
-            path_arg = Some(t);
-        }
-    }
-
-    let pat = pattern?;
-    let normalized_query = symbolish_or_alternation(pat)?;
-
-    // If a path was given, it must be inside an indexed repo. Otherwise we
-    // need the cwd to be inside one.
-    let (slug, _) = match path_arg {
-        Some(p) => match_indexed_path(p, repos)?,
-        None => match_cwd_to_repo(repos)?,
-    };
-
-    Some(format!(
-        "{} code-search --query {} --repo {}",
-        REWRITE_BIN,
-        shell_escape(&normalized_query),
-        shell_escape(&slug),
-    ))
-}
-
-/// Accept either a single symbol-shaped pattern OR a BRE alternation of them
-/// (`foo\|bar\|baz`). Returns the FTS5 query to pass to `code-search` —
-/// either the bare term or `term1 OR term2 OR …` (FTS5 default operator is
-/// AND, so explicit `OR` is required).
-fn symbolish_or_alternation(pat: &str) -> Option<String> {
-    let trimmed = pat.trim_matches(|c: char| c == '"' || c == '\'');
-    if is_symbolish(trimmed) {
-        return Some(trimmed.to_string());
-    }
-    if trimmed.contains("\\|") {
-        let terms: Vec<&str> = trimmed.split("\\|").map(str::trim).collect();
-        if terms.len() >= 2 && terms.iter().all(|t| is_symbolish(t)) {
-            return Some(terms.join(" OR "));
-        }
-    }
-    None
-}
-
-/// True if the input looks like a symbol name candidate — alnum/underscore
-/// only, ≥3 chars, no regex metacharacters.
-fn is_symbolish(s: &str) -> bool {
-    let s = s.trim_matches(|c: char| c == '"' || c == '\'');
-    if s.len() < 3 || s.len() > 80 {
-        return false;
-    }
-    s.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
 fn is_source_path(rel: &str) -> bool {
@@ -596,24 +365,6 @@ fn is_under_worktree(target: &Path, repo_abs_norm: &str) -> bool {
         dir = d.parent();
     }
     false
-}
-
-/// Try to find a repo whose abs_path contains the cwd. Returns (slug, "").
-fn match_cwd_to_repo(repos: &[CachedRepo]) -> Option<(String, String)> {
-    let cwd = std::env::current_dir().ok()?;
-    let target = normalize_path(&cwd.to_string_lossy());
-    let mut best: Option<(String, String, usize)> = None;
-    for repo in repos {
-        for rp in &repo.paths {
-            let abs_norm = normalize_path(&rp.abs_path);
-            if target == abs_norm || target.starts_with(&format!("{}/", abs_norm)) {
-                if best.as_ref().map(|b| b.2).unwrap_or(0) < abs_norm.len() {
-                    best = Some((repo.slug.clone(), String::new(), abs_norm.len()));
-                }
-            }
-        }
-    }
-    best.map(|(slug, rel, _)| (slug, rel))
 }
 
 /// Lowercase + forward-slash + strip the Windows extended-length `\\?\` prefix.
@@ -755,26 +506,6 @@ fn fetch_repo_paths_from_server() -> Result<Vec<CachedRepo>> {
 mod tests {
     use super::*;
 
-    // Absolute fixture root that is valid on the host OS: `D:/...` is only an
-    // absolute path on Windows (match_indexed_path joins cwd otherwise), so the
-    // Unix variant uses a POSIX-absolute root. Keeps these unit tests honest on
-    // the whole CI matrix.
-    #[cfg(windows)]
-    const BASE: &str = "D:/dev";
-    #[cfg(not(windows))]
-    const BASE: &str = "/dev";
-
-    fn repos() -> Vec<CachedRepo> {
-        vec![
-            CachedRepo {
-                slug: "demo".to_string(),
-                paths: vec![CachedRepoPath {
-                    abs_path: format!("{BASE}/demo"),
-                }],
-            },
-        ]
-    }
-
     /// Fresh, unique temp dir per test (no tempfile dependency).
     fn scratch_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -844,148 +575,71 @@ mod tests {
     }
 
     #[test]
-    fn split_simple() {
-        let segs = split_on_operators("git status");
-        assert_eq!(segs.len(), 1);
-        assert_eq!(segs[0].body, "git status");
-        assert!(segs[0].sep_after.is_none());
+    fn simple_command_splits_words_and_quotes() {
+        assert_eq!(simple_command("cat  src/a.ts").unwrap(), vec!["cat", "src/a.ts"]);
+        assert_eq!(simple_command("cat \"my dir/é.ts\"").unwrap(), vec!["cat", "my dir/é.ts"]);
+        assert_eq!(simple_command("cat 'a|b.ts'").unwrap(), vec!["cat", "a|b.ts"]);
     }
 
     #[test]
-    fn split_compound() {
-        let segs = split_on_operators("cargo build && cargo test || echo bad");
-        assert_eq!(segs.len(), 3);
-        assert_eq!(segs[0].sep_after.as_deref(), Some("&&"));
-        assert_eq!(segs[1].sep_after.as_deref(), Some("||"));
-        assert!(segs[2].sep_after.is_none());
+    fn simple_command_refuses_anything_the_shell_would_act_on() {
+        for cmd in [
+            "cat a.ts | wc -l",
+            "cat a.ts > out.txt",
+            "cat a.ts && rm b.ts",
+            "cat a.ts; ls",
+            "cat a.ts &",
+            "cat $F",
+            "cat \"$F\"",
+            "cat `ls`",
+            "cat src/*.ts",
+            "cat ~/a.ts",
+            "cat a.ts # note",
+            "cat a.ts\nrm b.ts",
+            "cat <<EOF",
+            "cat D:\\dev\\a.ts",
+            "cat 'a.ts",
+            "FOO=1 cat a.ts",
+            "",
+        ] {
+            assert!(simple_command(cmd).is_none(), "must pass through: {cmd}");
+        }
+    }
+
+    fn words(cmd: &str) -> Vec<String> {
+        simple_command(cmd).unwrap()
     }
 
     #[test]
-    fn split_pipe() {
-        let segs = split_on_operators("grep foo bar.ts | wc -l");
-        assert_eq!(segs.len(), 2);
-        assert_eq!(segs[0].sep_after.as_deref(), Some("|"));
+    fn cat_rewrites_one_large_source_file_only() {
+        let root = scratch_dir("cat");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let big = "x".repeat(MIN_REWRITE_BYTES as usize);
+        std::fs::write(root.join("src/big.ts"), &big).unwrap();
+        std::fs::write(root.join("src/small.ts"), "x").unwrap();
+        std::fs::write(root.join("big.md"), &big).unwrap();
+        let repos = repo_at(&root);
+        let base = root.to_string_lossy().replace("\\\\?\\", "").replace('\\', "/");
+
+        let r = rewrite_file_view(&words(&format!("cat {base}/src/big.ts")), &repos).unwrap();
+        assert!(r.starts_with("cortexmd code-outline --repo wtdemo --path src/big.ts --or-cat "), "{r}");
+        for cmd in [
+            format!("cat {base}/src/small.ts"),
+            format!("cat {base}/big.md"),
+            format!("cat {base}/src/missing.ts"),
+            format!("cat {base}/src/big.ts {base}/src/small.ts"),
+            format!("cat -A {base}/src/big.ts"),
+            "cat".to_string(),
+        ] {
+            assert!(rewrite_file_view(&words(&cmd), &repos).is_none(), "must pass through: {cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn split_respects_quotes() {
-        let segs = split_on_operators(r#"echo "hello && world""#);
-        assert_eq!(segs.len(), 1);
-    }
-
-    #[test]
-    fn shell_tokenize_simple() {
-        let toks = shell_tokenize("grep foo bar.ts");
-        assert_eq!(toks, vec!["grep", "foo", "bar.ts"]);
-    }
-
-    #[test]
-    fn shell_tokenize_quoted() {
-        let toks = shell_tokenize(r#"grep "hello world" file.ts"#);
-        assert_eq!(toks, vec!["grep", "hello world", "file.ts"]);
-    }
-
-    #[test]
-    fn symbolish_accepts_identifiers() {
-        assert!(is_symbolish("fooBarBaz"));
-        assert!(is_symbolish("snake_case_123"));
-    }
-
-    #[test]
-    fn symbolish_rejects_regex() {
-        assert!(!is_symbolish("foo.*bar"));
-        assert!(!is_symbolish("^Greeter"));
-        assert!(!is_symbolish("[abc]"));
-    }
-
-    #[test]
-    fn symbolish_rejects_too_short() {
-        assert!(!is_symbolish("ab"));
-        assert!(!is_symbolish(""));
-    }
-
-    #[test]
-    fn rewrite_grep_with_indexed_path_matches() {
-        let toks: Vec<String> =
-            vec!["grep".into(), "fooBar".into(), format!("{BASE}/demo/src")];
-        let r = rewrite_grep_like(&toks, &repos());
-        assert!(r.is_some());
-        let s = r.unwrap();
-        assert!(s.contains("code-search"));
-        assert!(s.contains("--query fooBar"));
-        assert!(s.contains("--repo demo"));
-    }
-
-    #[test]
-    fn rewrite_grep_regex_pattern_skipped() {
-        let toks: Vec<String> =
-            vec!["grep".into(), "foo.*".into(), format!("{BASE}/demo/src")];
-        assert!(rewrite_grep_like(&toks, &repos()).is_none());
-    }
-
-    #[test]
-    fn rewrite_grep_bre_alternation_emits_or_query() {
-        let toks: Vec<String> = vec![
-            "grep".into(),
-            "speech\\|tts\\|speak".into(),
-            format!("{BASE}/demo/src"),
-        ];
-        let r = rewrite_grep_like(&toks, &repos());
-        assert!(r.is_some(), "alternation should rewrite");
-        let s = r.unwrap();
-        assert!(s.contains("code-search"));
-        assert!(
-            s.contains("speech OR tts OR speak"),
-            "expected OR-joined query, got: {}",
-            s
-        );
-    }
-
-    #[test]
-    fn rewrite_grep_alternation_with_regex_term_skipped() {
-        // One alternation arm has a regex meta — whole thing must fall through.
-        let toks: Vec<String> = vec![
-            "grep".into(),
-            "speech\\|foo.*".into(),
-            format!("{BASE}/demo/src"),
-        ];
-        assert!(rewrite_grep_like(&toks, &repos()).is_none());
-    }
-
-    #[test]
-    fn rewrite_grep_unindexed_path_skipped() {
-        let toks: Vec<String> = vec![
-            "grep".into(),
-            "fooBar".into(),
-            format!("{BASE}/somewhere-else"),
-        ];
-        assert!(rewrite_grep_like(&toks, &repos()).is_none());
-    }
-
-    #[test]
-    fn rewrite_cat_indexed_source_matches() {
-        let toks: Vec<String> = vec!["cat".into(), format!("{BASE}/demo/src/foo.ts")];
-        let r = rewrite_file_view(&toks, &repos());
-        assert!(r.is_some());
-        assert!(r.unwrap().contains("code-outline"));
-    }
-
-    #[test]
-    fn rewrite_cat_non_source_skipped() {
-        let toks: Vec<String> = vec!["cat".into(), format!("{BASE}/demo/README.md")];
-        assert!(rewrite_file_view(&toks, &repos()).is_none());
-    }
-
-    #[test]
-    fn rewrite_head_with_n_flag_strips_it() {
-        let toks: Vec<String> = vec![
-            "head".into(),
-            "-n".into(),
-            "50".into(),
-            format!("{BASE}/demo/src/foo.ts"),
-        ];
-        let r = rewrite_head_tail(&toks, &repos());
-        assert!(r.is_some());
-        assert!(r.unwrap().contains("code-outline"));
+    fn grep_head_and_tail_always_pass_through() {
+        for cmd in ["grep -rn handler .", "rg handler", "head -50 src/a.ts", "tail -3 server.log"] {
+            assert!(matches!(compute_rewrite(cmd, false), RewriteOutcome::None), "{cmd}");
+        }
     }
 }

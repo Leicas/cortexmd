@@ -90,6 +90,11 @@ function stubCalls(cmd) {
     .filter((c) => !cmd || c.cmd === cmd);
 }
 
+/** Free text goes out as `--opt=value`: a value starting with "-" would be read as a flag. */
+function optValue(argv, name) {
+  return argv.find((x) => x.startsWith(`--${name}=`))?.slice(name.length + 3);
+}
+
 function resetLog() {
   try { rmSync(logFile, { force: true }); } catch { /* ignore */ }
 }
@@ -175,7 +180,7 @@ describe('(b) userprompt_hook', () => {
     const stores = stubCalls('store-memory');
     assert.equal(stores.length, 1);
     const a = stores[0].argv;
-    assert.equal(a[a.indexOf('--content') + 1], 'we deploy on Fridays');
+    assert.equal(optValue(a, 'content'), 'we deploy on Fridays');
     assert.equal(a[a.indexOf('--category') + 1], 'preference');
     assert.ok(a.includes('trigger-capture'));
     assert.equal(a[a.indexOf('--source') + 1], 'hook:UserPromptSubmit');
@@ -187,6 +192,21 @@ describe('(b) userprompt_hook', () => {
     resetLog();
     run('userprompt_hook.mjs', { prompt: 'Why does this snippet fail?\n```\nRemember that foo is bar baz\n```\nIt throws at runtime.' });
     assert.equal(stubCalls('store-memory').length, 0);
+  });
+  test('a prompt starting with dashes is passed as a value, not as a flag', () => {
+    resetLog();
+    run('userprompt_hook.mjs', { prompt: '---- database block of the compose file' });
+    assert.equal(optValue(stubCalls('recall')[0].argv, 'query'), '---- database block of the compose file');
+  });
+  test('the name of a slash command is left out of the query, a path is not', () => {
+    resetLog();
+    run('userprompt_hook.mjs', { prompt: '/goal make the vault search faster on large repos' });
+    run('userprompt_hook.mjs', { prompt: '/srv/data is full again, where do the logs go?' });
+    run('userprompt_hook.mjs', { prompt: '/a-very-long-command-name-alone' });
+    const rc = stubCalls('recall').map((c) => c.argv.join(' '));
+    assert.equal(rc.length, 2);
+    assert.ok(!rc[0].includes('/goal') && rc[0].includes('make the vault search faster'));
+    assert.ok(rc[1].includes('/srv/data'));
   });
   test('<private> content never reaches the query or the store', () => {
     resetLog();
@@ -201,7 +221,7 @@ describe('(b) userprompt_hook', () => {
     run('userprompt_hook.mjs', { prompt: 'Désormais le déploiement passe par la branche release. Vérifie les règles.' });
     const rc = stubCalls('recall');
     assert.equal(rc.length, 1);
-    const q = rc[0].argv[rc[0].argv.indexOf('--query') + 1];
+    const q = optValue(rc[0].argv, 'query');
     assert.ok(!/[éèêàç]/.test(q), `accents not stripped: ${q}`);
     assert.ok(q.startsWith('Desormais le deploiement'), q);
     const stores = stubCalls('store-memory');
@@ -238,7 +258,7 @@ describe('(c) posttooluse_hook', () => {
     const s = stubCalls('store-memory');
     assert.equal(s.length, 1);
     const a = s[0].argv;
-    assert.equal(a[a.indexOf('--title') + 1], 'git commit: fix: y');
+    assert.equal(optValue(a, 'title'), 'git commit: fix: y');
     assert.equal(a[a.indexOf('--source') + 1], 'hook:PostToolUse:git-commit');
     assert.ok(a.includes('auto-capture'));
     assert.ok(a.includes('repo:fixture-repo'));

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { config } from '../config.js';
 import { listFiles, readNote } from './vault.js';
-import { parseFrontmatter } from './frontmatter.js';
+import { parseFrontmatterLenient } from './frontmatter.js';
 import { setIndexedNotes, recordIndexRebuild } from './metrics.js';
 import { logger } from './logger.js';
 import { isEmbeddingsReady, searchSemantic, embedAndIndex, removeFromVectorIndex, enqueueEmbedSync } from './embeddings.js';
@@ -234,10 +234,22 @@ let miniSearch: MiniSearch;
  * invalidation key for caches derived from the index (the recall graph).
  */
 let indexVersion = 0;
+/**
+ * Like `indexVersion`, but only for changes the link graph can see: a note
+ * added or removed, a new title, a new body. Every recall bumps heat / access
+ * frontmatter on the notes it returns; those must not cost the next recall a
+ * graph rebuild.
+ */
+let linkVersion = 0;
 class VersionedDocMeta extends Map<string, DocMeta> {
-  override set(key: string, value: DocMeta): this { indexVersion++; return super.set(key, value); }
-  override delete(key: string): boolean { indexVersion++; return super.delete(key); }
-  override clear(): void { indexVersion++; super.clear(); }
+  override set(key: string, value: DocMeta): this {
+    indexVersion++;
+    const prev = super.get(key);
+    if (!prev || prev.title !== value.title || prev.content !== value.content) linkVersion++;
+    return super.set(key, value);
+  }
+  override delete(key: string): boolean { indexVersion++; linkVersion++; return super.delete(key); }
+  override clear(): void { indexVersion++; linkVersion++; super.clear(); }
 }
 const docMeta: Map<string, DocMeta> = new VersionedDocMeta();
 
@@ -406,7 +418,7 @@ function recordFromMeta(relPath: string, m: DocMeta): NoteRecord {
 
 /** Markdown → NoteRecord via `metadataForNote` (the backend's `toRecord`). */
 export function noteRecordFor(relPath: string, content: string): NoteRecord {
-  const { data, body } = parseFrontmatter(content);
+  const { data, body } = parseFrontmatterLenient(content);
   return recordFromMeta(relPath, metadataForNote(relPath, data, body));
 }
 
@@ -701,6 +713,7 @@ async function runRebuild(): Promise<void> {
       let permissionErrors = 0;
       const permissionSamples: string[] = [];
       const otherErrors: Array<{ path: string; error: string }> = [];
+      const malformed: Array<{ path: string; error: string }> = [];
 
       // stat + read with bounded concurrency (the boot pass used to await each
       // file in turn); results are applied in listing order.
@@ -735,7 +748,10 @@ async function runRebuild(): Promise<void> {
           const r = res.value;
           if (r.skip) return;
           const { content } = r;
-          const { data, body } = parseFrontmatter(content);
+          // Invalid YAML must not hide a note: index what can be read, and record
+          // its mtime below so it is not re-read and re-logged on every tick.
+          const { data, body, error: yamlError } = parseFrontmatterLenient(content);
+          if (yamlError) malformed.push({ path: relPath, error: yamlError });
 
           // Coerce every tag element to a string so numeric YAML tags (e.g. `2024`)
           // can never propagate into docMeta.tags and crash tag tooling downstream.
@@ -793,6 +809,11 @@ async function runRebuild(): Promise<void> {
       if (permissionErrors > 0) {
         logger.error('Permission denied during indexing', {
           vault, count: permissionErrors, samples: permissionSamples,
+        });
+      }
+      if (malformed.length > 0) {
+        logger.warn('Notes with invalid frontmatter indexed from salvaged properties (repair: vault-hygiene frontmatter)', {
+          vault, count: malformed.length, samples: malformed.slice(0, 5),
         });
       }
       for (const e of otherErrors.slice(0, 5)) {
@@ -958,7 +979,7 @@ export async function reindexSourceVaults(): Promise<void> {
  */
 export async function indexNote(filePath: string): Promise<void> {
   const { content } = await readNote(filePath);
-  const { data, body } = parseFrontmatter(content);
+  const { data, body } = parseFrontmatterLenient(content);
 
   const tags: string[] = (Array.isArray(data.tags) ? data.tags : []).map(String);
   const title =
@@ -1337,6 +1358,21 @@ function filterByAsOf<T extends { path: string }>(
   });
 }
 
+// Raw link targets of each note body, kept while the body is unchanged: parsing
+// every body again was most of the cost of a graph rebuild.
+const bodyLinks = new Map<string, { content: string; targets: string[] }>();
+
+function linkTargetsOf(notePath: string, content: string): string[] {
+  const hit = bodyLinks.get(notePath);
+  if (hit && hit.content === content) {
+    hit.content = content; // equal text: do not keep a second copy of it alive
+    return hit.targets;
+  }
+  const targets = extractWikilinks(content);
+  bodyLinks.set(notePath, { content, targets });
+  return targets;
+}
+
 /**
  * Build the note↔note wikilink graph and the title→path index from the current
  * in-memory docMeta. Cheap (no I/O — reuses already-parsed note bodies) and
@@ -1368,19 +1404,23 @@ function buildLinkGraphFromDocMeta(): {
   const linkGraph = new Map<string, Set<string>>();
   for (const [p, meta] of docMeta) {
     const resolved = new Set<string>();
-    for (const target of extractWikilinks(meta.content)) {
+    for (const target of linkTargetsOf(p, meta.content)) {
       const t = resolveWikilink(target, lookup, p);
       if (t) resolved.add(t);
     }
     linkGraph.set(p, resolved);
   }
+  if (bodyLinks.size > docMeta.size) {
+    for (const p of bodyLinks.keys()) if (!docMeta.has(p)) bodyLinks.delete(p);
+  }
   return { linkGraph, titleToPath };
 }
 
 // Recall graph cache. Building the wikilink graph + PPR transition lists costs
-// ~300 ms at 10k notes, so it is built once per index version (exact: every
-// index mutation bumps `indexVersion`) rather than per query. KG mention edges
-// live outside the index, so the cache also expires on a short TTL.
+// hundreds of ms at 10k notes, so it is built once per link version (exact:
+// every change to a note's path, title or body bumps `linkVersion`) rather than
+// per query. KG mention edges live outside the index, so the cache also expires
+// on a short TTL.
 let cachedRecallGraph: { version: number; at: number; graph: RecallGraph } | null = null;
 const RECALL_GRAPH_KG_TTL_MS = 5 * 60_000;
 
@@ -1388,7 +1428,7 @@ function getRecallGraph(): RecallGraph {
   const now = Date.now();
   if (
     cachedRecallGraph &&
-    cachedRecallGraph.version === indexVersion &&
+    cachedRecallGraph.version === linkVersion &&
     now - cachedRecallGraph.at < RECALL_GRAPH_KG_TTL_MS
   ) {
     return cachedRecallGraph.graph;
@@ -1396,7 +1436,7 @@ function getRecallGraph(): RecallGraph {
   const { linkGraph, titleToPath } = buildLinkGraphFromDocMeta();
   const mentions = kgAllMentionTriples(); // {subject(title), predicate, object(entity)}
   const graph = buildRecallGraph({ linkGraph, titleToPath, mentions });
-  cachedRecallGraph = { version: indexVersion, at: now, graph };
+  cachedRecallGraph = { version: linkVersion, at: now, graph };
   return graph;
 }
 

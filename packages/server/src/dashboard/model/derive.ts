@@ -149,8 +149,8 @@ function num(v: unknown): number { return typeof v === 'number' && isFinite(v) ?
 /**
  * Per-tool latency-regression signal. `ratio` is current p95 ÷ baseline p95
  * (0 when there is no usable baseline), classified via `toolP95Regression`.
- * A tool also flags `bad` when its own tail (max ÷ p95) breaches
- * `latencyTailRatio`, so a spiky tool is caught even with no prior baseline.
+ * `tailRatio` (max ÷ p95) is information only: the max is all-time and survives
+ * restarts, so one old outlier says nothing about the tool today.
  */
 export interface ToolRegression {
   tool: string;
@@ -158,12 +158,22 @@ export interface ToolRegression {
   baselineP95: number;
   ratio: number;
   tailRatio: number;
+  /** Calls behind the current p95. */
+  samples: number;
   state: PillState;
 }
 
+/** Under this many recent calls the p95 is just the slowest call: never "regressed". */
+const REGRESSION_MIN_SAMPLES = 20;
+/** Smaller p95 increases (ms) are timer noise, whatever the ratio. */
+const REGRESSION_MIN_DELTA_MS = 50;
+
 export interface DerivedSignals {
   // Operations
+  /** Error responses ÷ non-health requests over the last hour. */
   errorRatePct: number;
+  /** The same ratio over the all-time counters. */
+  errorRateTotalPct: number;
   rpmSeries: number[];
   rpmTrend: Trend;
   latencyTrend: Trend;
@@ -208,7 +218,10 @@ export function computeDerived(payload: Dict): DerivedSignals {
   };
   // Error rate is computed against non-health requests (health checks are noise).
   const nonHealth = Math.max(0, totalRequests - requestMix.health);
-  const errorRatePct = Math.round(ratio(errorResponses, nonHealth) * 100 * 10) / 10;
+  const pct = (n: number, d: number) => Math.round(ratio(n, d) * 100 * 10) / 10;
+  const errorRateTotalPct = pct(errorResponses, nonHealth);
+  const recent = obj(payload.recentErrorWindow);
+  const errorRatePct = payload.recentErrorWindow ? pct(num(recent.errors), num(recent.requests)) : errorRateTotalPct;
 
   const latencyHistory = arr(payload.latencyHistory) as Array<Dict>;
   const rpmSeries = latencyHistory.map((e) => num(e.requestCount));
@@ -229,8 +242,7 @@ export function computeDerived(payload: Dict): DerivedSignals {
   ) / 100;
 
   // Per-tool regression flags: compare each tool's live p95 against the
-  // persisted baseline p95 (from `toolBaselines`, seeded on restart). A tool
-  // is `bad` if its p95 blew past the baseline OR its own max/p95 tail is heavy.
+  // persisted baseline p95 (from `toolBaselines`, seeded on restart).
   const toolBaselines = obj(payload.toolBaselines);
   const toolRegressions: Record<string, ToolRegression> = {};
   for (const [name, raw] of Object.entries(toolCalls)) {
@@ -241,12 +253,12 @@ export function computeDerived(payload: Dict): DerivedSignals {
     const baselineP95 = num(base.p95);
     const regRatio = baselineP95 > 0 ? Math.round((p95 / baselineP95) * 100) / 100 : 0;
     const tailRatio = p95 > 0 ? Math.round((maxLat / p95) * 100) / 100 : 0;
-    // Worst of the two signals wins; missing baseline → ratio contributes 'ok'.
-    const regState = baselineP95 > 0 ? pillState(regRatio, 'toolP95Regression') : 'ok';
-    const tailState = pillState(tailRatio, 'latencyTailRatio');
-    const rank: Record<PillState, number> = { ok: 0, warn: 1, bad: 2 };
-    const state = rank[tailState] > rank[regState] ? tailState : regState;
-    toolRegressions[name] = { tool: name, p95, baselineP95, ratio: regRatio, tailRatio, state };
+    const samples = num(t.samples);
+    let state: PillState = baselineP95 > 0 && p95 - baselineP95 >= REGRESSION_MIN_DELTA_MS
+      ? pillState(regRatio, 'toolP95Regression')
+      : 'ok';
+    if (state === 'bad' && samples < REGRESSION_MIN_SAMPLES) state = 'warn';
+    toolRegressions[name] = { tool: name, p95, baselineP95, ratio: regRatio, tailRatio, samples, state };
   }
 
   // Sessions: active in the last 60s + concentration of requests.
@@ -318,6 +330,7 @@ export function computeDerived(payload: Dict): DerivedSignals {
 
   return {
     errorRatePct,
+    errorRateTotalPct,
     rpmSeries,
     rpmTrend,
     latencyTrend,

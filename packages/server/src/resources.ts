@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getDocMeta, getIndexedNoteCount } from './lib/search.js';
 import { getMetrics } from './lib/metrics.js';
 import { readNote, listFiles } from './lib/vault.js';
-import { parseFrontmatter } from './lib/frontmatter.js';
+import { parseFrontmatterLenient } from './lib/frontmatter.js';
 import { config } from './config.js';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -59,7 +59,7 @@ export function registerResources(server: McpServer): void {
           for (const f of files) {
             try {
               const { content } = await readNote(f);
-              const { data } = parseFrontmatter(content);
+              const { data } = parseFrontmatterLenient(content);
 
               if (data.temperature !== 'hot' && !(data.heat_score && data.heat_score >= 7)) {
                 continue;
@@ -123,7 +123,7 @@ export function registerResources(server: McpServer): void {
           for (const f of files) {
             try {
               const { content } = await readNote(f);
-              const { data } = parseFrontmatter(content);
+              const { data } = parseFrontmatterLenient(content);
 
               if (data.type !== 'memory') continue;
 
@@ -189,7 +189,7 @@ export function registerResources(server: McpServer): void {
           for (const f of files) {
             try {
               const { content } = await readNote(f);
-              const { data, body } = parseFrontmatter(content);
+              const { data, body } = parseFrontmatterLenient(content);
 
               // Extract lines with unchecked task markers
               const lines = body.split('\n');
@@ -346,7 +346,7 @@ export function registerResources(server: McpServer): void {
           for (const f of files) {
             try {
               const { content } = await readNote(f);
-              const { data } = parseFrontmatter(content);
+              const { data } = parseFrontmatterLenient(content);
 
               // Temperature counts
               if (data.temperature === 'hot') hotCount++;

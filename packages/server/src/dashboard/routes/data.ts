@@ -9,7 +9,7 @@ import { readAgentDiary } from '../../lib/journal.js';
 import { getDreamHistory, getLlmStatus } from '../model/state.js';
 import { getGraphSnapshot, searchGraphNodes, getGraphNeighborhood } from '../../lib/graph.js';
 import { readNote } from '../../lib/vault.js';
-import { parseFrontmatter } from '../../lib/frontmatter.js';
+import { parseFrontmatterLenient } from '../../lib/frontmatter.js';
 import { extractWikilinks } from '../../lib/markdown.js';
 import { sanitizePath } from '../../lib/sanitize.js';
 import { config } from '../../config.js';
@@ -189,7 +189,7 @@ export function registerDataRoutes(router: Router): void {
     try {
       const notePath = sanitizePath(String(req.query.path ?? ''));
       const { content, etag } = await readNote(notePath);
-      const { data: frontmatter } = parseFrontmatter(content);
+      const { data: frontmatter } = parseFrontmatterLenient(content);
       const linksOut = extractWikilinks(content);
       const title =
         (typeof frontmatter.title === 'string' && frontmatter.title) ||

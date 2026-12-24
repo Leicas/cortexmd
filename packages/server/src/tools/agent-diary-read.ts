@@ -31,31 +31,27 @@ function parseEntry(entry: { date: string; time: string; text: string }): Parsed
 export function register(server: McpServer): void {
   server.tool(
     'agent_diary_read',
-    `Read an agent's diary entries with silent-aware filtering, or list all agents.
-
-Like diary_read, but understands silent entries written via agent_diary_append (hook-driven writes). Entries are tagged with a \`silent\` boolean and optional \`source\` string extracted from the _via {source}_ suffix.
-
-Pass agentName="" to list all agents. Use silentOnly to see only hook snapshots; use excludeSilent to see only deliberate human-authored entries.`,
+    `Read an agent's diary entries, or list all agents (agentName="").`,
     {
       agentName: z
         .string()
-        .describe('Name of the agent whose diary to read. Pass empty string to list all agents.'),
+        .describe('Diary name; "" lists all agents'),
       limit: z
         .number()
         .optional()
-        .describe('Max entries to return after filtering (default: 10)'),
+        .describe('Default 10'),
       since: z
         .string()
         .optional()
-        .describe('ISO date (YYYY-MM-DD); only return entries on/after this date'),
+        .describe('YYYY-MM-DD, inclusive'),
       silentOnly: z
         .boolean()
         .optional()
-        .describe('When true, return only silent entries'),
+        .describe('Only unattended hook entries'),
       excludeSilent: z
         .boolean()
         .optional()
-        .describe('When true, exclude silent entries. Mutually exclusive with silentOnly.'),
+        .describe('Only deliberate entries'),
     },
     wrapToolHandler('agent_diary_read', async (params) => {
       const agentName = (params.agentName as string).trim();

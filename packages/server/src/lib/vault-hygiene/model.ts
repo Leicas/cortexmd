@@ -27,7 +27,7 @@ export interface HygieneNote {
 const FM_RE = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 
 /** gray-matter turns unquoted YAML dates into Date objects; write them back as text. */
-function normaliseDates(value: unknown): unknown {
+export function normaliseDates(value: unknown): unknown {
   if (value instanceof Date) {
     if (Number.isNaN(value.getTime())) return String(value);
     const iso = value.toISOString();

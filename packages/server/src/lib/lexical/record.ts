@@ -4,7 +4,7 @@
  * should export its `metadataForNote` and pass a `toRecord` built on it so there
  * is exactly one metadata contract (see docs/ARCHITECTURE.md §6).
  */
-import { parseFrontmatter } from '../frontmatter.js';
+import { parseFrontmatterLenient } from '../frontmatter.js';
 import { classifyPath } from '../collections.js';
 import type { NoteRecord } from './types.js';
 
@@ -20,7 +20,7 @@ function toIsoDay(v: unknown): string | undefined {
 const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
 
 export function noteRecordFromMarkdown(relPath: string, content: string): NoteRecord {
-  const { data, body } = parseFrontmatter(content);
+  const { data, body } = parseFrontmatterLenient(content);
   const title = data.title ?? relPath.replace(/\.md$/, '').split('/').pop() ?? relPath;
   return {
     path: relPath,

@@ -78,6 +78,9 @@ export function getCodeDb(): BetterSqlite3.Database {
     CREATE INDEX IF NOT EXISTS idx_symbols_repo_path ON symbols(repo_id, relative_path);
     CREATE INDEX IF NOT EXISTS idx_symbols_name      ON symbols(name);
     CREATE INDEX IF NOT EXISTS idx_symbols_qname     ON symbols(qualified_name);
+    -- Needed by the parent_id foreign key: without it every deleted symbol scans
+    -- the whole table to apply ON DELETE SET NULL.
+    CREATE INDEX IF NOT EXISTS idx_symbols_parent    ON symbols(parent_id);
 
     CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
       name, signature, docstring,

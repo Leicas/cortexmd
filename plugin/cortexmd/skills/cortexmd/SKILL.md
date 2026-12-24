@@ -15,7 +15,7 @@ In an indexed repo (`code_repo_list` lists it), acquire information step by step
 1. `code_file_outline(repo, path)` — what a file contains, no body
 2. `code_symbol_search(query, repo)` — find by name / signature / docstring
 3. `code_symbol_get(id)` — one body (≤200 lines)
-4. `code_symbol_callers(id)` / `code_symbol_callees(id)` / `code_change_impact(id)` / `code_call_chain(source, target)` — call-graph questions
+4. `code_symbol_callers(id)` / `code_symbol_callees(id)` / `code_change_impact(id)` / `code_call_chain(source, target)` — call-graph questions (through `tool_invoke` when not in your tool list)
 5. `code_find_dead_code` / `code_find_import_cycles` / `code_find_semantic_duplicates` / `code_detect_breaking_changes` — repo-wide audits
 
 Languages: TS/JS, Python, Rust, Go, C/C++, Java, Kotlin, Ruby, PHP, Dart.

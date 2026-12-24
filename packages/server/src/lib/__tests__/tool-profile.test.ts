@@ -61,12 +61,12 @@ async function connect(server: McpServer): Promise<Client> {
 }
 
 describe('parseToolProfile', () => {
-  it('defaults to standard (lean surface) unless a profile is explicitly chosen', () => {
-    expect(DEFAULT_TOOL_PROFILE).toBe('standard');
+  it('defaults to adaptive unless a profile is explicitly chosen', () => {
+    expect(DEFAULT_TOOL_PROFILE).toBe('adaptive');
     expect(parseToolProfile('full')).toBe('full');
-    expect(parseToolProfile('')).toBe('standard');
-    expect(parseToolProfile(undefined)).toBe('standard');
-    expect(parseToolProfile('bogus')).toBe('standard');
+    expect(parseToolProfile('')).toBe('adaptive');
+    expect(parseToolProfile(undefined)).toBe('adaptive');
+    expect(parseToolProfile('bogus')).toBe('adaptive');
   });
 
   it('honours an explicit profile', () => {

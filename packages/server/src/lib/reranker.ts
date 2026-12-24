@@ -58,17 +58,11 @@ let consecutiveFailures = 0;
 let breakerState: BreakerState = 'closed';
 let breakerOpenedAt = 0;
 
-function breakerAllows(): boolean {
-  if (breakerState === 'closed') return true;
-  if (breakerState === 'open') {
-    if (Date.now() - breakerOpenedAt >= COOLDOWN_MS) {
-      breakerState = 'half-open';
-      logger.info('Reranker circuit breaker entering half-open state');
-      return true; // allow one probe
-    }
-    return false;
-  }
-  // half-open: allow the probe request
+/** True once per cooldown: the caller must then run one probe (state is half-open). */
+function breakerWantsProbe(): boolean {
+  if (breakerState !== 'open' || Date.now() - breakerOpenedAt < COOLDOWN_MS) return false;
+  breakerState = 'half-open';
+  logger.info('Reranker circuit breaker entering half-open state');
   return true;
 }
 
@@ -191,12 +185,22 @@ export async function rerankResults(
     return fallback;
   }
 
-  // Circuit breaker: skip if open
-  if (!breakerAllows()) {
+  // Circuit breaker: skip unless closed. The recovery probe replays this query
+  // in the background, so nobody waits out the timeout of a provider that was
+  // failing a moment ago.
+  if (breakerState !== 'closed') {
     metricsState.fallbackCount++;
+    if (breakerWantsProbe()) void callProvider(query, candidates);
     return fallback;
   }
+  const ranking = await callProvider(query, candidates);
+  if (ranking) return ranking;
+  metricsState.fallbackCount++;
+  return fallback;
+}
 
+/** One provider call, recorded in the metrics and the breaker. Null on failure; never throws. */
+async function callProvider(query: string, candidates: RerankerCandidate[]): Promise<number[] | null> {
   const start = Date.now();
   metricsState.totalCalls++;
   metricsState.lastCallTimestamp = start;
@@ -215,16 +219,15 @@ export async function rerankResults(
     return ranking;
   } catch (err) {
     metricsState.totalErrors++;
-    metricsState.fallbackCount++;
     metricsState.totalLatencyMs += Date.now() - start;
     breakerRecordFailure();
-    logger.warn('Reranker failed, falling back to original order', {
+    logger.warn('Reranker failed, keeping the original order', {
       provider: resolvedProvider,
       error: err instanceof Error ? err.message : String(err),
       breakerState,
       consecutiveFailures,
     });
-    return fallback;
+    return null;
   }
 }
 

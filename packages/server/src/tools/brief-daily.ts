@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { readNote, listFiles } from '../lib/vault.js';
-import { parseFrontmatter } from '../lib/frontmatter.js';
+import { parseFrontmatterLenient } from '../lib/frontmatter.js';
 import { searchNotes } from '../lib/search.js';
 import { config } from '../config.js';
 import { stat } from 'node:fs/promises';
@@ -32,7 +32,7 @@ export function register(server: McpServer): void {
       let dailySummary = '';
       try {
         const { content } = await readNote(dailyNotePath);
-        const { body } = parseFrontmatter(content);
+        const { body } = parseFrontmatterLenient(content);
         dailySummary = body.trim();
       } catch {
         dailySummary = '_No daily note found for this date._';
@@ -66,7 +66,7 @@ export function register(server: McpServer): void {
         for (const r of taskResults) {
           try {
             const { content } = await readNote(r.path);
-            const { data } = parseFrontmatter(content);
+            const { data } = parseFrontmatterLenient(content);
             if (data.type === 'task' && data.status === 'open') {
               openTasks.push({ path: r.path, title: data.title || r.title });
             }
@@ -85,7 +85,7 @@ export function register(server: McpServer): void {
         for (const f of files.slice(0, 300)) {
           try {
             const { content } = await readNote(f);
-            const { data } = parseFrontmatter(content);
+            const { data } = parseFrontmatterLenient(content);
             if (data.temperature === 'hot' || (data.heat_score && data.heat_score >= 7)) {
               hotItems.push({
                 path: f,

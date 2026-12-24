@@ -16,7 +16,7 @@ export function register(server: McpServer): void {
   server.tool(
     'vault_hygiene',
     `Dry-run vault maintenance report (never writes). Sub-commands: ${HYGIENE_COMMANDS.join(', ')} (or "all").
-broken-links: unresolvable [[links]] → plain text (+ creates missing diary-linked Projects/Machines stubs). hook-echoes: shell/tool-result/commit/prompt echo captures → archive. junk-projects: auto-reconciled Projects/ notes no diary vouches for → merge/archive. tags: msg:<id>→gmail_id, Gmail labels→email_label, drop source:* duplicates, unspace "k: v". digests: Memories/consolidated → type digest, low, cold, source links → consolidated_from. auto-related: strip ## Related (auto) links to digests/emails. reheat: heat/temperature contradicting category+importance.
+frontmatter: invalid YAML rewritten from its salvaged properties, only when no word is lost (else reported). broken-links: unresolvable [[links]] → plain text (+ creates missing diary-linked Projects/Machines stubs). hook-echoes: shell/tool-result/commit/prompt echo captures → archive. junk-projects: auto-reconciled Projects/ notes no diary vouches for → merge/archive. tags: msg:<id>→gmail_id, Gmail labels→email_label, drop source:* duplicates, unspace "k: v". digests: Memories/consolidated → type digest, low, cold, source links → consolidated_from. auto-related: strip ## Related (auto) links to digests/emails. reheat: heat/temperature contradicting category+importance.
 Returns counts per command and a sample of planned changes. To APPLY, the owner runs the CLI with --apply --backup-dir.`,
     {
       commands: z

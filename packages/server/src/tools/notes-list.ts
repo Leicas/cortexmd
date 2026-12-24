@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { listFiles, readNote } from '../lib/vault.js';
-import { parseFrontmatter } from '../lib/frontmatter.js';
+import { parseFrontmatterLenient } from '../lib/frontmatter.js';
 import { wrapToolHandler } from '../lib/tool-wrapper.js';
 import { sanitizePath } from '../lib/sanitize.js';
 import { getDocMeta } from '../lib/search.js';
@@ -165,7 +165,7 @@ export function register(server: McpServer): void {
         await mapWithConcurrency(diskFallbackPaths, 16, async (filePath) => {
           try {
             const { content } = await readNote(filePath);
-            const { data } = parseFrontmatter(content);
+            const { data } = parseFrontmatterLenient(content);
 
             const tags: string[] = Array.isArray(data.tags) ? data.tags : [];
             const noteType = data.type as string | undefined;
@@ -211,7 +211,7 @@ export function register(server: McpServer): void {
         let updated: string | undefined;
         try {
           const { content } = await readNote(c.path);
-          const { data } = parseFrontmatter(content);
+          const { data } = parseFrontmatterLenient(content);
           updated = coerceDate(data.last_updated ?? data.updated);
           // Prefer frontmatter created if meta.date was empty.
           if (created === undefined) created = coerceDate(data.created);

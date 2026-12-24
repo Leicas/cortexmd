@@ -13,6 +13,11 @@ export interface SimilarNotesResult {
   suggestion: string | null;
 }
 
+/** The part of similarNotes worth a client's context: the closest few, by path. */
+export function similarForResponse(notes: ReadonlyArray<SimilarNote>): Array<{ path: string; score: number }> {
+  return notes.slice(0, 3).map(({ path, score }) => ({ path, score }));
+}
+
 /**
  * Find notes similar to the given content, excluding a specific path.
  * Uses the existing hybrid search (lexical + semantic via RRF).

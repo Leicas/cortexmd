@@ -485,16 +485,24 @@ export const config = {
   // MMR relevance/novelty trade-off for the final selection (1 = no diversity).
   recallMmrLambda: parseFloat(process.env.RECALL_MMR_LAMBDA ?? '0.85'),
   // Minimum-evidence floor (abstention). Rank-relative scores cannot tell the
-  // best of a bad lot from a real match, so recall looks at two absolute
-  // signals over the candidates: the best hit's BM25 per unit of query IDF
-  // mass ("lexical evidence") and the best cosine similarity. When BOTH are
-  // under their floor the query is treated as unanswerable and recall returns
-  // nothing; between the floor and recallLowConfidenceEvidence the results are
-  // returned but flagged low-confidence. RECALL_MIN_EVIDENCE=off disables.
+  // best of a bad lot from a real match, so each hit gets an absolute
+  // confidence from the two signals that are comparable across queries:
+  //   confidence = lexicalEvidence / LEXICAL_SCALE + cosine / SEMANTIC_SCALE
+  // (lexicalEvidence = BM25 per unit of query IDF mass; LEXICAL_ONLY_SCALE is
+  // used while the semantic arm is off). memory_recall returns nothing when the
+  // best hit is under recallMinConfidence and flags the answer when it is under
+  // recallLowConfidence; the prompt hook, which nobody asked for, drops every
+  // HIT under recallHookMinConfidence. Calibrated on the real-vault dev set
+  // with all-MiniLM-L6-v2 (docs/BENCHMARKS.md, "Hook noise"): recalibrate
+  // SEMANTIC_SCALE for a model whose cosines sit in another range.
+  // RECALL_MIN_EVIDENCE=off disables all of it.
   recallMinEvidence: (process.env.RECALL_MIN_EVIDENCE ?? 'on').toLowerCase() !== 'off',
-  recallMinLexicalEvidence: parseFloat(process.env.RECALL_MIN_LEXICAL_EVIDENCE ?? '2.5'),
-  recallMinSimilarity: parseFloat(process.env.RECALL_MIN_SIMILARITY ?? '0.55'),
-  recallLowConfidenceEvidence: parseFloat(process.env.RECALL_LOW_CONFIDENCE_EVIDENCE ?? '6'),
+  recallConfidenceLexicalScale: parseFloat(process.env.RECALL_CONFIDENCE_LEXICAL_SCALE ?? '20'),
+  recallConfidenceSemanticScale: parseFloat(process.env.RECALL_CONFIDENCE_SEMANTIC_SCALE ?? '0.6'),
+  recallConfidenceLexicalOnlyScale: parseFloat(process.env.RECALL_CONFIDENCE_LEXICAL_ONLY_SCALE ?? '3.6'),
+  recallMinConfidence: parseFloat(process.env.RECALL_MIN_CONFIDENCE ?? '0.7'),
+  recallLowConfidence: parseFloat(process.env.RECALL_LOW_CONFIDENCE ?? '1'),
+  recallHookMinConfidence: parseFloat(process.env.RECALL_HOOK_MIN_CONFIDENCE ?? '1'),
   // memory_recall candidate pool. 'durable' (default): type:memory notes plus
   // durable non-memory notes the memory-kind classifier calls semantic or
   // procedural (project notes, references, CRM entities, runbooks…) at a
@@ -639,7 +647,7 @@ export const config = {
   coRecallEnabled: process.env.CO_RECALL !== 'false',
   coRecallWeight: parseFloat(process.env.CO_RECALL_WEIGHT ?? '0.2'),
 
-  // Tool profile: standard (default) | chatgpt | tiny | nav | core | lean | full.
+  // Tool profile: adaptive (default) | standard | chatgpt | tiny | nav | core | lean | full.
   // Only trims what `tools/list` advertises (fewer manifest tokens per
   // session). Tools outside the profile stay registered and enabled: they are
   // discoverable via `tool_search` and invocable via the advertised
@@ -647,7 +655,7 @@ export const config = {
   // raw MCP client). TOOL_PROFILE=full advertises everything (pre-1.21
   // behaviour). OBSIDIAN_TOOL_PROFILE is the legacy name, still honoured.
   // Parsed/validated by lib/tool-profile.ts parseToolProfile().
-  toolProfile: (process.env.TOOL_PROFILE || process.env.OBSIDIAN_TOOL_PROFILE || 'standard').toLowerCase().trim(),
+  toolProfile: (process.env.TOOL_PROFILE || process.env.OBSIDIAN_TOOL_PROFILE || 'adaptive').toLowerCase().trim(),
 
   // ChatGPT connector `search`/`fetch` tools (src/tools/search-fetch.ts).
   // Registered + advertised under TOOL_PROFILE=chatgpt, or under any profile

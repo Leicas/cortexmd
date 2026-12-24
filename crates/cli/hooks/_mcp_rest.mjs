@@ -514,7 +514,7 @@ export function excludeSeen(payload, seen) {
 export async function recall({ query, limit = 5, kinds = 'both', seen = [], project = '', minImportance = '' }) {
   const base = [
     'recall',
-    '--query', query,
+    `--query=${query}`,
     '--limit', String(limit),
     '--kinds', kinds,
     '--format', 'json',
@@ -550,7 +550,7 @@ export async function recall({ query, limit = 5, kinds = 'both', seen = [], proj
 export async function recallBlock({ query, limit = 5, kinds = 'both', header, maxChars = 400 }) {
   const args = [
     'recall',
-    '--query', query,
+    `--query=${query}`,
     '--limit', String(limit),
     '--kinds', kinds,
     '--format', 'block',
@@ -567,8 +567,8 @@ export async function recallBlock({ query, limit = 5, kinds = 'both', header, ma
 }
 
 export async function storeMemory({ content, category = 'observation', title, tags = [], source }) {
-  const args = ['store-memory', '--content', content, '--category', category, '--format', 'json'];
-  if (title) args.push('--title', title);
+  const args = ['store-memory', `--content=${content}`, '--category', category, '--format', 'json'];
+  if (title) args.push(`--title=${title}`);
   if (source) args.push('--source', source);
   for (const t of tags) args.push('--tag', t);
   const r = runCortexmd(args);

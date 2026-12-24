@@ -295,6 +295,27 @@ describe('minimum-evidence floor', () => {
 
   it('candidate lists without evidence fields (legacy callers) are never floored', () => {
     expect(memory.assessRecallEvidence([hit(P.decision, 1.0)]).level).toBe('ok');
+    expect(memory.filterByConfidence([hit(P.decision, 1.0)], 1)).toHaveLength(1);
+  });
+
+  it('the two signals add up: medium keywords + medium similarity is a solid hit', () => {
+    const both = hit(P.decision, 1.0, { lexicalEvidence: 9, semanticSim: 0.4 });
+    const wordsOnly = hit(P.chatter, 0.9, { lexicalEvidence: 9 });
+    const simOnly = hit(P.email, 0.8, { semanticSim: 0.4 });
+    expect(paths(memory.filterByConfidence([both, wordsOnly, simOnly], 1) as never)).toEqual([P.decision]);
+  });
+
+  it('filterByConfidence drops weak hits one by one, and everything for an off-topic prompt', () => {
+    const strong = hit(P.decision, 0.5, { lexicalEvidence: 25, semanticSim: 0.5 });
+    expect(memory.filterByConfidence([weak(P.chatter, 1), strong], 1)).toEqual([strong]);
+    expect(memory.filterByConfidence([weak(P.chatter, 1), weak(P.decision, 0.9)], 1)).toEqual([]);
+    cfg.recallMinEvidence = false;
+    expect(memory.filterByConfidence([weak(P.chatter, 1)], 1)).toHaveLength(1);
+  });
+
+  it('while the semantic arm is off, keywords alone are judged on their own scale', () => {
+    expect(memory.filterByConfidence([hit(P.decision, 1, { lexicalEvidence: 7 })], 1)).toHaveLength(1);
+    expect(memory.filterByConfidence([hit(P.decision, 1, { lexicalEvidence: 3 })], 1)).toHaveLength(0);
   });
 });
 

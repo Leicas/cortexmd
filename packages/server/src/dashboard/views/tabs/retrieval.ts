@@ -27,14 +27,15 @@
  * SVG the client writes into the CSS scaffolds (`.arm-bar` / `.validity-lane` /
  * `.arm-compare`). No new endpoints, no external chart lib.
  */
-import { kpi, sectionHead, statusPill, emptyState } from '../components.js';
+import { kpi, sectionHead, statusPill } from '../components.js';
 
 export function renderRetrievalTab(): string {
   // ── Insight strip + promoted KPIs ─────────────────────────────────────────
   const sowhat = `<div class="sowhat" id="retSoWhat"></div>`;
 
+  // Eval-only panels stay hidden until a report exists (retrieval.js).
   const kpis = `
-  <div class="grid">
+  <div class="grid" id="retKpis" style="display:none">
     <div class="col-3">${kpi({
       label: 'Recall@k', valueId: 'kpiRecall', value: '—',
       subId: 'kpiRecallSub', deltaId: 'kpiRecallDelta',
@@ -99,7 +100,7 @@ export function renderRetrievalTab(): string {
 
   // ── Recall Quality — THE HERO (col-12) ────────────────────────────────────
   const zoneQuality = `
-  <div class="grid">
+  <div class="grid" id="retQuality" style="display:none">
     <div class="col-12 card" id="qualityCard" style="border-top:2px solid transparent;border-image:var(--brand-grad) 1;box-shadow:var(--brand-glow),var(--shadow-2)">
       ${sectionHead('Recall Quality', `<span class="card-sub" id="qualityMeta" style="margin:0">—</span>`)}
       <div class="card-sub" style="margin:0 0 .75rem">
@@ -119,9 +120,6 @@ export function renderRetrievalTab(): string {
             <span><i style="background:var(--warn)"></i>Stale Leak</span>
           </div>
         </div>
-      </div>
-      <div id="qualityEmpty" style="display:none">
-        ${emptyState('No eval run yet', 'Run npm run eval to score the recall arms against the gold set and populate this panel.')}
       </div>
     </div>
   </div>`;
@@ -156,7 +154,7 @@ export function renderRetrievalTab(): string {
         <div><div class="card-label">Avg Degree</div><div class="card-value card-value--xl mono" id="grAvgDeg">0</div></div>
       </div>
 
-      <div style="margin-top:.9rem;border-top:1px solid var(--line-faint);padding-top:.7rem">
+      <div id="grSpreadBox" style="margin-top:.9rem;border-top:1px solid var(--line-faint);padding-top:.7rem">
         <div class="card-label">Seed → spread <span class="card-label-aux mono" id="grSeedQuery"></span></div>
         <div id="grSpread" style="margin-top:.5rem">
           <div class="empty-msg" style="padding:0">No PPR query recorded yet.</div>

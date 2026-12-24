@@ -847,6 +847,16 @@ export function removeFromVectorIndex(docPath: string): void {
   }
 }
 
+/**
+ * The stored lead vector of a note (title + opening of the body), or null when
+ * the index has none. No model pass.
+ */
+export function leadVector(docPath: string): number[] | null {
+  const lead = ready && index ? noteChunks.get(docPath)?.[0] : undefined;
+  if (!lead) return null;
+  try { return index.getPoint(lead.id); } catch { return null; }
+}
+
 /** A note-level semantic hit. `path` + `score` are the stable contract. */
 export interface SemanticHit {
   path: string;
@@ -1060,7 +1070,7 @@ export async function checkSemanticDuplicate(
     const text = content.slice(0, 1024).trim();
     if (!text) return { isDuplicate: false, mode: 'semantic' };
 
-    const embedding = await embedText(text);
+    const embedding = await embedText(text, { cache: true });
     // A duplicate is a near-copy of a whole NOTE: compare against lead vectors
     // only (chunk 0 = title + opening — what the one-vector-per-note index
     // held), so a paragraph buried in a long digest never blocks a new memory.

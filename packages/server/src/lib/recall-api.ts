@@ -16,6 +16,9 @@
  *                  `memories` list (same rule as the tool's kinds /
  *                  includeEpisodic: semantic + procedural first, episodic as
  *                  the low-priority tier)
+ *   - per-hit confidence floor (RECALL_HOOK_MIN_CONFIDENCE): a prompt that
+ *                  matches nothing in the vault gets nothing, instead of the
+ *                  three least bad notes
  *   - time words in the query ("last week", "latest") → date filter /
  *                  recency preference, exactly as in the tool; `time` in the
  *                  response says what was applied. `timeAware: false` turns
@@ -27,7 +30,7 @@
 import { hybridSearch, getDocMeta } from './search.js';
 import { projectSlug } from './journal.js';
 import {
-  rescoreRecall, touchRecalledMemories, searchRecallPool, planRecallTime, IMPORTANCE_ORDER,
+  rescoreRecall, touchRecalledMemories, searchRecallPool, planRecallTime, filterByConfidence, IMPORTANCE_ORDER,
   type RecallTimeInfo, type RescoredResult,
 } from './memory.js';
 import { isMemoryKind, type MemoryKind } from './memory-kind.js';
@@ -148,7 +151,16 @@ export function validateRecallBody(raw: unknown): Required<Pick<RecallBody, 'que
   return { query, limit, kinds, excludeArchived, project, minImportance, seen, memoryKinds, includeEpisodic, timeAware };
 }
 
-export async function recallForHook(body: RecallBody, now: Date = new Date()): Promise<RecallResponse> {
+/** Under this many notes, term statistics are too thin to call a hit weak. */
+const CONFIDENCE_MIN_NOTES = 200;
+
+/**
+ * `solicited`: the user or agent asked for this search (ChatGPT's `search`
+ * tool), so weak hits are returned too; a hook injects unasked, so it only gets
+ * hits that reach config.recallHookMinConfidence.
+ */
+export async function recallForHook(body: RecallBody, now: Date = new Date(), opts: { solicited?: boolean } = {}): Promise<RecallResponse> {
+  const floor = opts.solicited || getDocMeta().size < CONFIDENCE_MIN_NOTES ? 0 : config.recallHookMinConfidence;
   const {
     query: rawQuery, limit, kinds, excludeArchived, project, minImportance, seen, memoryKinds, includeEpisodic, timeAware,
   } = validateRecallBody(body);
@@ -183,7 +195,7 @@ export async function recallForHook(body: RecallBody, now: Date = new Date()): P
         asOf: bounds.asOf ?? (config.bitemporalKg ? new Date().toISOString() : undefined),
         filter: (p) => !isHookExcluded(p),
       }, { kinds: memoryKinds, includeEpisodic });
-      return rescoreRecall(pool.results, {
+      return rescoreRecall(filterByConfidence(pool.results, floor), {
         limit,
         minImportance,
         relatedTo,
@@ -224,8 +236,9 @@ export async function recallForHook(body: RecallBody, now: Date = new Date()): P
 
   if (kinds !== 'memory') {
     const dm = getDocMeta();
-    const hits = await hybridSearch(query, { limit: overFetch, excludeArchived });
-    for (const r of hits) {
+    // No LLM rerank: hooks call this on every prompt and would wait for it.
+    const hits = await hybridSearch(query, { limit: overFetch, excludeArchived, rerank: false });
+    for (const r of filterByConfidence(hits, floor)) {
       if (notes.length >= limit) break;
       if (seenSet.has(r.path)) continue;
       const meta = dm.get(r.path);

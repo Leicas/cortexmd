@@ -392,12 +392,14 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Request-Id', requestId);
 
   const start = Date.now();
+  // Read now: a mounted middleware (`/dashboard`) that answers itself leaves
+  // req.path without its mount prefix.
+  const p = req.path;
   res.on('finish', () => {
     const durationMs = Date.now() - start;
 
     // Classify request by path
     let category: RequestCategory;
-    const p = req.path;
     if (p === '/health') {
       category = 'health';
     } else if (p === '/mcp') {
@@ -413,12 +415,17 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     recordCategorizedRequest(category);
 
     if (res.statusCode >= 400) {
-      recordErrorResponse();
+      recordErrorResponse(category);
     }
 
-    logger.info('request', {
+    // Successful polling (HUD every few seconds per machine, health checks,
+    // dashboard assets) is debug: at info it pushed every useful line out of the
+    // 200-entry buffer behind the Logs tab within two minutes.
+    const polling = res.statusCode < 400 && (category === 'health' || p.startsWith('/dashboard/assets/')
+      || p === '/dashboard/api/health' || p === '/api/hud-stats' || p === '/api/code-index-requests');
+    logger[polling ? 'debug' : 'info']('request', {
       method: req.method,
-      path: req.path,
+      path: p,
       status: res.statusCode,
       durationMs,
       requestId,
@@ -474,14 +481,16 @@ function checkHeapPressure(): void {
 // accepts: Bearer API key / OAuth JWT, dashboard session cookie, or
 // forward-auth Remote-User when PROXY_AUTH=true. Keep field names stable.
 app.get('/health', async (req, res) => {
+  res.json((await isRequestAuthenticated(req)) ? healthDetail() : healthBase());
+});
+
+function healthBase(): { status: string; version: string; commit: string } {
   const state = getIndexState();
   const status = state === 'indexing' ? 'indexing' : state === 'error' ? 'degraded' : 'ok';
-  const base = { status, version: config.appVersion, commit: config.gitSha };
-  if (!(await isRequestAuthenticated(req))) {
-    res.json(base);
-    return;
-  }
+  return { status, version: config.appVersion, commit: config.gitSha };
+}
 
+function healthDetail(): Record<string, unknown> {
   const metrics = getMetrics();
 
   // lib/search.ts exports getLastIndexUpdate() once DEV-B lands; guard so
@@ -496,12 +505,12 @@ app.get('/health', async (req, res) => {
     }
   }
 
-  res.json({
-    ...base,
+  return {
+    ...healthBase(),
     uptime: metrics.uptime,
     activeSessions: sessions.size,
     indexedNotes: getIndexedNoteCount(),
-    index: { state, progress: getIndexProgress() },
+    index: { state: getIndexState(), progress: getIndexProgress() },
     heap: heapSnapshot(),
     sessions: {
       active: sessions.size,
@@ -514,8 +523,8 @@ app.get('/health', async (req, res) => {
     // aggregates (never query text or paths).
     searchBackend: safeLexicalStatus(),
     restarts: { lastExit: lastExitInfo },
-  });
-});
+  };
+}
 
 function safeLexicalStatus(): unknown {
   try {
@@ -674,7 +683,9 @@ app.get('/api/hud-stats', apiKeyMiddleware, async (_req, res) => {
       const tp = await import('./lib/tool-profile.js');
       const profile = tp.parseToolProfile(config.toolProfile as string);
       const allowed = tp.profileMembership(profile);
-      mcpToolEnabled = allowed ? allowed.size : mcpToolTotal;
+      mcpToolEnabled = profile === 'adaptive'
+        ? (await import('./lib/tool-surface.js')).currentSurface().tools.length
+        : allowed ? allowed.size : mcpToolTotal;
     } catch {
       mcpToolEnabled = mcpToolTotal;
     }
@@ -1919,6 +1930,10 @@ app.delete('/dashboard/api/source-vaults/:name', dashboardAuthMiddleware, (req: 
 
 // Dashboard (Authelia-protected)
 app.use('/dashboard', dashboardAuthMiddleware);
+// The /health detail for the dashboard's Server card. A reverse proxy that
+// authenticates only /dashboard sends no Remote-User on /health, so the card
+// would otherwise get the public payload.
+app.get('/dashboard/api/health', (_req: Request, res: Response) => { res.json(healthDetail()); });
 app.use(dashboardRouter);
 
 // API key middleware for /mcp (MCP clients use Bearer token)

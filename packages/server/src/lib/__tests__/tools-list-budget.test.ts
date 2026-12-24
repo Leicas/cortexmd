@@ -13,7 +13,7 @@ import { register as registerToolInvoke } from '../../tools/tool-invoke.js';
  * so 24k chars ≈ 6k tokens. Measured when introduced: ~20.4k chars (18 tools),
  * versus ~87k chars (86 tools) when `full` was the default.
  */
-const DEFAULT_TOOLS_LIST_BUDGET_CHARS = 24_000;
+const DEFAULT_TOOLS_LIST_BUDGET_CHARS = 16_000;
 
 async function connect(server: McpServer): Promise<Client> {
   const client = new Client({ name: 'budget-test', version: '0.0.0' });
@@ -28,12 +28,12 @@ function text(res: unknown): string {
 }
 
 describe('default tools/list', () => {
-  it('unset profile resolves to standard', () => {
-    expect(parseToolProfile(undefined)).toBe('standard');
-    expect(DEFAULT_TOOL_PROFILE).toBe('standard');
+  it('unset profile resolves to adaptive', () => {
+    expect(parseToolProfile(undefined)).toBe('adaptive');
+    expect(DEFAULT_TOOL_PROFILE).toBe('adaptive');
   });
 
-  it('is the standard surface and stays within the token budget', async () => {
+  it('is the standard surface on a new server, within the token budget', async () => {
     const server = createServer({ profile: DEFAULT_TOOL_PROFILE, searchFetch: false });
     const client = await connect(server);
     try {

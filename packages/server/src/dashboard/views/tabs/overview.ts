@@ -4,6 +4,7 @@
  * FLAGSHIP REFERENCE IMPLEMENTATION (REVAMP.md §5 TAB 1). The executive summary:
  *   Band A — System Status strip (cross-tab roll-up of "is everything up?")
  *   Band B — KPI scorecards (the 8 headline numbers; each deep-links to detail)
+ *   Band B″ — Context: what the tool list and the replies cost clients in tokens
  *   Band C — Attention feed (only actionable/anomalous items)
  *   Band D — Operational detail (the legacy charts + Tool Usage table, demoted)
  *
@@ -117,6 +118,36 @@ export function renderOverviewTab(): string {
     </div>
   </div>`;
 
+  // ── Band B″ — Context ─────────────────────────────────────────────────────
+  // payload.context (model/context.ts): null, hence hidden, until a first MCP
+  // session has registered the tools.
+  const contextCard = `
+  <div class="grid" id="ctxBand" style="display:none">
+    <div class="col-12 card">
+      <div class="section-head">
+        <div class="section-title" style="margin:0">Context cost</div>
+        <span class="card-sub" id="ctxWindow" style="margin:0"></span>
+      </div>
+      <div class="grid" style="margin:.5rem 0 0">
+        <div class="col-4">
+          <div class="card-label">Tool list, per session</div>
+          <div class="card-value card-value--xl" id="ctxManifest">—</div>
+          <div class="card-sub" id="ctxManifestSub"></div>
+          <div class="stacked-bar stacked-bar--sm" id="ctxManifestBar" style="margin-top:.5rem" role="img" aria-label="Listed tools vs all registered tools"></div>
+          <div id="ctxChanges" style="margin-top:.75rem"></div>
+        </div>
+        <div class="col-8">
+          <div class="card-label">Tokens returned by tool <span class="card-label-aux">total · per call</span></div>
+          <div id="ctxReplies" style="margin-top:.4rem"></div>
+        </div>
+      </div>
+      <details id="ctxNever" style="margin-top:.75rem">
+        <summary class="card-sub" id="ctxNeverHead" style="cursor:pointer;margin:0"></summary>
+        <div class="card-sub mono" id="ctxNeverList" style="margin:.4rem 0 0;line-height:1.7"></div>
+      </details>
+    </div>
+  </div>`;
+
   // ── Band C — Attention feed (col-8 / col-4 split) ─────────────────────────
   const attention = `
   <div class="grid">
@@ -168,8 +199,9 @@ export function renderOverviewTab(): string {
           <tbody id="toolTableBody"></tbody>
         </table>
       </div>
+      <button type="button" class="btn btn--sm btn--ghost" id="toolTableMore" style="display:none;margin-top:.5rem"></button>
     </div>
   </div>`;
 
-  return statusStrip + kpiRow1 + kpiRow2 + serverCard + attention + detail;
+  return statusStrip + kpiRow1 + kpiRow2 + contextCard + attention + serverCard + detail;
 }

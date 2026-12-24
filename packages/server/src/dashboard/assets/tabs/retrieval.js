@@ -15,7 +15,8 @@
 // Honesty rules encoded here: a dormant arm is shown hatched with a "dormant"
 // pill (never a zero-width lie); PPR-off shows the graph substrate only; a
 // real-vault run's inapplicable metrics (PIT/leak) read "n/a" rather than a fake
-// 0; and the whole quality panel falls back to an empty-state before first eval.
+// 0; and the eval-only panels (KPI row, Recall Quality) are hidden before the
+// first eval: the so-what strip says so in one line.
 
 /** @typedef {import('../core.js').Ctx} Ctx */
 
@@ -332,16 +333,10 @@ var ARM_LABELS = {
 function renderQuality(el, ctx, d) {
   var $ = ctx.$;
   var q = d.quality;
-  var body = $('qualityBody'), empty = $('qualityEmpty'), meta = $('qualityMeta');
-
-  if (!q || !q.arms || !q.arms.length) {
-    if (body) body.style.display = 'none';
-    if (empty) empty.style.display = '';
-    if (meta) meta.textContent = 'not run';
-    return;
-  }
-  if (body) body.style.display = '';
-  if (empty) empty.style.display = 'none';
+  var meta = $('qualityMeta');
+  var scored = !!(q && q.arms && q.arms.length);
+  ['retKpis', 'retQuality'].forEach(function (id) { var box = $(id); if (box) box.style.display = scored ? '' : 'none'; });
+  if (!scored) return;
 
   var realVault = q.mode === 'real-vault';
   if (meta) meta.textContent = 'eval: ' + (q.mode || '—') + ' · ' + ctx.fmt.fmtAgo(q.ranAt) + ' · k=' + (q.k || '—');
@@ -543,12 +538,10 @@ function renderGraph(el, ctx, d) {
   var spread = $('grSpread');
   var qLabel = $('grSeedQuery');
   var ss = g.lastSeedSpread;
+  var spreadBox = $('grSpreadBox');
+  if (spreadBox) spreadBox.style.display = g.enabled ? '' : 'none';
 
-  if (!g.enabled) {
-    if (qLabel) qLabel.textContent = '';
-    if (spread) spread.innerHTML = '<div class="empty-msg" style="padding:0">Dormant — enable PPR_RECALL to rank over the graph and see reach.</div>';
-    return;
-  }
+  if (!g.enabled) return;
   if (!ss) {
     if (qLabel) qLabel.textContent = '';
     if (spread) spread.innerHTML = '<div class="empty-msg" style="padding:0">No PPR query recorded yet.</div>';

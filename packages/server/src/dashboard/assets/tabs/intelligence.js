@@ -295,6 +295,9 @@ export default {
       }
     }
 
+    // Panels a dream cycle fills: nothing to show before the first one.
+    if ($('dreamFindings')) $('dreamFindings').style.display = dream ? '' : 'none';
+    if ($('dreamHistoryCard')) $('dreamHistoryCard').style.display = dh.length ? '' : 'none';
     if (dream) {
       $('dreamStatus').textContent = 'Last: ' + fmtAgo(dream.timestamp) + ' (' + dream.durationMs + 'ms)';
       $('dreamNarrative').textContent = dream.narrative;
@@ -313,18 +316,21 @@ export default {
 
     // Local LLM status pill.
     var llm = data.llmStatus || {};
+    var rr = llm.reranker || {};
     var llmPillEl = $('llmPill');
     if (llmPillEl) {
       if (!llm.configured) llmPillEl.innerHTML = pillHtml('muted', 'not configured');
-      else if (llm.available) llmPillEl.innerHTML = pillHtml('ok', 'online');
-      else llmPillEl.innerHTML = pillHtml('bad', 'offline');
+      else if (!llm.available) llmPillEl.innerHTML = pillHtml('bad', 'offline');
+      else if (rr.circuitBreaker && rr.circuitBreaker.state !== 'closed') llmPillEl.innerHTML = pillHtml('warn', 'online · reranking paused');
+      else llmPillEl.innerHTML = pillHtml('ok', 'online');
     }
-    $('llmModel').textContent = llm.model || '—';
+    $('llmModel').textContent = (llm.model || '—')
+      + (rr.totalCalls ? ' · rerank: ' + rr.totalErrors + ' of ' + rr.totalCalls + ' calls failed, avg ' + rr.avgLatencyMs + ' ms' : '');
     var llmUrlEl = $('llmUrl');
     if (llmUrlEl) llmUrlEl.textContent = llm.baseUrl ? llm.baseUrl + '/v1/...' : '';
     var llmErrEl = $('llmError');
     if (llmErrEl) {
-      if (llm.lastError && !llm.available) {
+      if (llm.configured && llm.lastError && !llm.available) {
         llmErrEl.innerHTML = '<svg class="state-error-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg><div>' + esc(llm.lastError) + '</div>';
         llmErrEl.style.display = '';
       } else {
@@ -334,6 +340,7 @@ export default {
 
     var llmSugEl = $('llmSuggestions');
     var suggestions = llm.recentSuggestions || [];
+    if ($('llmSuggestionsBox')) $('llmSuggestionsBox').style.display = suggestions.length ? '' : 'none';
     if (!suggestions.length) {
       llmSugEl.innerHTML = '<span class="empty-msg">No LLM suggestions yet. Run a dream cycle with LLM consolidation.</span>';
     } else {

@@ -19,6 +19,7 @@
 import { config } from '../config.js';
 import { logger } from './logger.js';
 import {
+  kgAddTriple,
   kgSupersede,
   kgQueryEntity,
   isKgInitialized,
@@ -49,8 +50,8 @@ export const SINGLE_VALUED: ReadonlySet<string> = new Set([
   'assigned_to',
   'reports_to',
   // Typed predicates from memory-extractor.ts extractTypedFacts (decision /
-  // fact notes only). depends_on / replaced_by are multi-valued: never here.
-  'runs_on',
+  // fact notes only). runs_on / depends_on / replaced_by are multi-valued:
+  // never here ("runs on server-2" and "runs on CPU" are both true).
   'version_is',
   'owned_by',
   'located_at',
@@ -74,7 +75,74 @@ export interface DerivedFact {
  */
 interface ExtractRule {
   re: RegExp;
-  build: (groups: Record<string, string>) => { subject: string; predicate: string; object: string } | null;
+  build: (groups: Record<string, string>, ctx: RuleContext) => { subject: string; predicate: string; object: string } | null;
+}
+
+interface RuleContext {
+  /** The sentence the rule matched in. */
+  sentence: string;
+  /** The one project the note is about, when that is unambiguous. */
+  project?: string;
+}
+
+// Words that name no particular thing: "the office", "our new service".
+const GENERIC_WORDS: ReadonlySet<string> = new Set([
+  'the', 'a', 'an', 'our', 'my', 'your', 'their', 'his', 'her', 'its', 'this', 'that', 'each', 'every', 'any', 'some',
+  'and', 'or', 'but', 'so', 'if', 'for', 'of', 'in', 'on', 'at', 'to', 'by', 'with', 'from', 'as',
+  'new', 'old', 'main', 'other', 'same', 'whole', 'entire', 'current', 'primary', 'production', 'prod', 'staging', 'dev', 'test', 'local',
+  'le', 'la', 'les', 'un', 'une', 'des', 'du', 'de', 'notre', 'mon', 'ma', 'ce', 'cette', 'nouveau', 'nouvelle',
+]);
+
+// Nouns that are a KIND of thing, not a thing. A fact about "the server" in one
+// note says nothing about "the server" of another note.
+const GENERIC_NOUNS: ReadonlySet<string> = new Set([
+  'server', 'service', 'app', 'application', 'api', 'backend', 'frontend', 'site', 'website', 'platform', 'project',
+  'database', 'db', 'model', 'system', 'tool', 'script', 'bot', 'agent', 'dashboard', 'version', 'build', 'release',
+  'image', 'container', 'package', 'library', 'plugin', 'extension', 'office', 'team', 'repo', 'repository', 'it',
+  'serveur', 'application', 'projet', 'base', 'outil', 'bureau', 'équipe', 'equipe', 'site', 'modèle', 'modele', 'dépôt', 'depot',
+]);
+
+/** True when a subject names a kind of thing only ("the server", "main app"). */
+export function isGenericSubject(subject: string): boolean {
+  const words = subject.toLowerCase().split(/\s+/).filter(Boolean);
+  return words.every((w) => GENERIC_WORDS.has(w) || GENERIC_NOUNS.has(w));
+}
+
+/**
+ * The single project a note is about: frontmatter `project`, else the only
+ * `[[Projects/x]]` link in its body. Undefined when there is none or several.
+ */
+export function noteProject(frontmatter: Record<string, unknown>, body: string): string | undefined {
+  if (typeof frontmatter.project === 'string' && frontmatter.project.trim()) {
+    return frontmatter.project.replace(/^\[\[|\]\]$/g, '').replace(/^Projects\//i, '').split('|')[0].trim().toLowerCase() || undefined;
+  }
+  const names = new Set<string>();
+  for (const m of body.matchAll(/\[\[Projects\/([^\]|#]+)/gi)) names.add(m[1].trim().replace(/\.md$/i, '').toLowerCase());
+  return names.size === 1 ? [...names][0] : undefined;
+}
+
+/**
+ * The named component a database sentence is about ("for the billing service"),
+ * else the note's project, else null: with no known subject the sentence must
+ * not produce a fact. It used to be a literal 'billing service', so one
+ * project's database choice closed every other project's.
+ */
+function databaseSubject(ctx: RuleContext): string | null {
+  const names = new Set<string>();
+  for (const m of ctx.sentence.matchAll(/([A-Za-z0-9][\w-]*)\s+(service|project|app|application|api|backend|platform|site|server)\b/gi)) {
+    if (!isGenericSubject(m[1])) names.add(`${m[1]} ${m[2]}`.toLowerCase());
+  }
+  if (names.size > 1) return null;
+  const named = [...names][0];
+  if (named) return ctx.project && !named.startsWith(`${ctx.project} `) ? `${named} (${ctx.project})` : named;
+  return ctx.project ? `${ctx.project} project` : null;
+}
+
+/** "the engineering team office" → "engineering team office"; a bare "the office" needs the note's project. */
+function officeSubject(mods: string | undefined, ctx: RuleContext): string | null {
+  const words = (mods ?? '').toLowerCase().split(/\s+/).filter((w) => w && !GENERIC_WORDS.has(w));
+  if (words.length > 0) return `${words.join(' ')} office`;
+  return ctx.project ? `${ctx.project} office` : null;
 }
 
 /**
@@ -96,34 +164,46 @@ function normalizeBuilding(raw: string): string {
 const EXTRACT_RULES: ExtractRule[] = [
   // "the office moved to Building C" / "office has moved to Building C, floor 3"
   {
-    re: /office\s+(?:has\s+)?moved\s+to\s+(?<obj>Building\s+[A-Za-z0-9]+(?:,?\s+floor\s+\d+)?)/i,
-    build: (g) => ({ subject: 'team office', predicate: 'office_location', object: normalizeBuilding(g.obj) }),
+    re: /(?<mods>(?:[\w-]+\s+){0,3})office\s+(?:has\s+)?moved\s+to\s+(?<obj>Building\s+[A-Za-z0-9]+(?:,?\s+floor\s+\d+)?)/i,
+    build: (g, ctx) => {
+      const subject = officeSubject(g.mods, ctx);
+      return subject ? { subject, predicate: 'office_location', object: normalizeBuilding(g.obj) } : null;
+    },
   },
   // "the office is located in Building A" / "office is in Building A, floor 3"
   {
-    re: /office\s+is\s+(?:located\s+)?in\s+(?<obj>Building\s+[A-Za-z0-9]+(?:,?\s+floor\s+\d+)?)/i,
-    build: (g) => ({ subject: 'team office', predicate: 'office_location', object: normalizeBuilding(g.obj) }),
+    re: /(?<mods>(?:[\w-]+\s+){0,3})office\s+is\s+(?:located\s+)?in\s+(?<obj>Building\s+[A-Za-z0-9]+(?:,?\s+floor\s+\d+)?)/i,
+    build: (g, ctx) => {
+      const subject = officeSubject(g.mods, ctx);
+      return subject ? { subject, predicate: 'office_location', object: normalizeBuilding(g.obj) } : null;
+    },
   },
   // "<Person> is (now) the tech lead of (the) <Project>" — subject is the
   // project (the thing whose lead changes), object is the person.
   {
     re: /(?<person>[A-Z][a-zA-Z]+)\s+is\s+(?:now\s+)?the\s+tech\s+lead\s+of\s+(?:the\s+)?(?<proj>[A-Za-z0-9][\w-]*)/i,
-    build: (g) => ({ subject: `${g.proj.trim()} project`, predicate: 'tech_lead_of', object: g.person.trim() }),
+    build: (g) => (isGenericSubject(g.proj) ? null : { subject: `${g.proj.trim()} project`, predicate: 'tech_lead_of', object: g.person.trim() }),
   },
   // "<Person> now leads (the) <Project>"
   {
     re: /(?<person>[A-Z][a-zA-Z]+)\s+now\s+leads\s+(?:the\s+)?(?<proj>[A-Za-z0-9][\w-]*)/i,
-    build: (g) => ({ subject: `${g.proj.trim()} project`, predicate: 'tech_lead_of', object: g.person.trim() }),
+    build: (g) => (isGenericSubject(g.proj) ? null : { subject: `${g.proj.trim()} project`, predicate: 'tech_lead_of', object: g.person.trim() }),
   },
   // "use Postgres as the primary database" / "chose Postgres as our primary db"
   {
     re: /(?:use|using|chose|choosing|switched\s+to|migrated\s+to)\s+(?<obj>[A-Za-z0-9][\w-]*)\s+as\s+(?:the|our)\s+primary\s+(?:database|db)/i,
-    build: (g) => ({ subject: 'billing service', predicate: 'primary_database', object: g.obj.trim() }),
+    build: (g, ctx) => {
+      const subject = databaseSubject(ctx);
+      return subject ? { subject, predicate: 'primary_database', object: g.obj.trim() } : null;
+    },
   },
   // "primary database is now Postgres" / "primary db is Postgres"
   {
     re: /primary\s+(?:database|db)\s+is\s+(?:now\s+)?(?<obj>[A-Za-z0-9][\w-]*)/i,
-    build: (g) => ({ subject: 'billing service', predicate: 'primary_database', object: g.obj.trim() }),
+    build: (g, ctx) => {
+      const subject = databaseSubject(ctx);
+      return subject ? { subject, predicate: 'primary_database', object: g.obj.trim() } : null;
+    },
   },
 ];
 
@@ -134,17 +214,22 @@ const EXTRACT_RULES: ExtractRule[] = [
  *
  * `validFrom` and `source` are left blank here (the caller fills them from the
  * note's frontmatter/path) — `extractFacts` is purely the prose→triple step.
+ *
+ * `project` scopes sentences that do not name their subject; without it they
+ * yield nothing.
  */
-export function extractFacts(noteTitle: string, body: string): Array<{ subject: string; predicate: string; object: string }> {
-  const text = `${noteTitle}\n${body}`;
+export function extractFacts(noteTitle: string, body: string, project?: string): Array<{ subject: string; predicate: string; object: string }> {
+  const sentences = `${noteTitle}\n${body}`.split(/\n+|(?<=[.!?;])\s+/);
   const out: Array<{ subject: string; predicate: string; object: string }> = [];
   const seen = new Set<string>();
   try {
     for (const rule of EXTRACT_RULES) {
-      const m = rule.re.exec(text);
+      let m: RegExpExecArray | null = null;
+      let sentence = '';
+      for (sentence of sentences) if ((m = rule.re.exec(sentence))) break;
       if (!m) continue;
       const groups = (m.groups ?? {}) as Record<string, string>;
-      const fact = rule.build(groups);
+      const fact = rule.build(groups, { sentence, project });
       if (!fact) continue;
       if (!fact.subject || !fact.object) continue;
       if (!SINGLE_VALUED.has(fact.predicate)) continue;
@@ -179,6 +264,24 @@ function noteValidFrom(frontmatter: Record<string, unknown>): string | undefined
   return undefined;
 }
 
+/** A longer note says more than the one fact that changed. */
+const SINGLE_FACT_MAX_CHARS = 300;
+const SINGLE_FACT_MAX_SENTENCES = 2;
+
+/**
+ * True when closing one fact may close the whole note: its text (headings and
+ * link-only lines aside) is a sentence or two. `valid_to` hides the NOTE from
+ * present-day recall, so stamping a page of facts because one of them changed
+ * would lose all the others.
+ */
+export function isSingleFactNote(body: string): boolean {
+  const text = body.split('\n')
+    .filter((l) => !/^\s*#/.test(l) && l.replace(/\[\[[^\]]*\]\]|[\s\-*·•,;:|]|related|see also|voir aussi/gi, '') !== '')
+    .join('\n').trim();
+  if (text.length > SINGLE_FACT_MAX_CHARS) return false;
+  return text.split(/\n+|(?<=[.!?])\s+(?=[\p{Lu}\d])/u).filter((s) => s.trim()).length <= SINGLE_FACT_MAX_SENTENCES;
+}
+
 /**
  * Stamp an EARLIER (superseded) source note's frontmatter with its closing
  * event time and the forward link to the note that replaced it, then re-index
@@ -193,6 +296,8 @@ async function stampSupersededNote(
   try {
     const { content } = await readNote(supersededPath);
     const { data, body } = parseFrontmatter(content);
+    // The KG row is closed either way; only a one-fact note is hidden with it.
+    if (!isSingleFactNote(body)) return false;
 
     // Only overwrite valid_to when currently unset, so a manually-ended note is
     // never clobbered (mirrors kgSupersede's COALESCE on the KG row).
@@ -278,13 +383,24 @@ export async function runSupersessionPass(
     notePath;
   const validFrom = noteValidFrom(frontmatter) ?? new Date().toISOString().slice(0, 10);
 
-  const facts = extractFacts(title, body);
-  // Typed single-valued facts (runs_on / version_is / owned_by / located_at)
-  // from deliberate decision / fact notes; email and machine captures yield none.
+  const project = noteProject(frontmatter, body);
+  const facts = extractFacts(title, body, project);
+  // Typed single-valued facts (version_is / owned_by / located_at) from
+  // deliberate decision / fact notes; email and machine captures yield none.
   for (const t of extractTypedFacts({ body, title, frontmatter, path: notePath })) {
+    let subject = t.subject;
+    if (isGenericSubject(subject)) {
+      if (!project) continue; // "the server": whose?
+      subject = `${subject} (${project})`;
+    }
+    if (t.predicate === 'runs_on') {
+      // Multi-valued: recorded, but never closes another fact.
+      try { kgAddTriple(subject, t.predicate, t.object, { validFrom, source: notePath }); } catch { /* non-critical */ }
+      continue;
+    }
     if (!SINGLE_VALUED_TYPED.has(t.predicate)) continue;
-    if (facts.some((f) => f.subject === t.subject && f.predicate === t.predicate)) continue;
-    facts.push({ subject: t.subject, predicate: t.predicate, object: t.object });
+    if (facts.some((f) => f.subject === subject && f.predicate === t.predicate)) continue;
+    facts.push({ subject, predicate: t.predicate, object: t.object });
   }
   if (facts.length === 0) return { applied: true, stamped: [] };
 

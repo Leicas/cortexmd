@@ -2724,15 +2724,36 @@ pub fn cmd_code_outline(args: CodeOutlineArgs) -> Result<()> {
     if args.path.trim().is_empty() {
         anyhow::bail!("--path is required and cannot be empty");
     }
+    let outline = fetch_outline(&args);
+    let Some(file) = args.or_cat.as_deref() else {
+        println!("{}", serde_json::to_string(&outline?)?);
+        return Ok(());
+    };
+    match outline {
+        Ok(mut resp) if resp["symbols"].as_array().is_some_and(|s| !s.is_empty()) => {
+            // The reader asked for the text: say what this is and how to get it.
+            resp["note"] = serde_json::json!(
+                "Outline of this large file, not its text. One symbol: code_symbol_get(id). The text: the Read tool, or sed -n 'A,Bp'."
+            );
+            println!("{}", serde_json::to_string(&resp)?);
+        }
+        _ => {
+            use std::io::Write;
+            let bytes = std::fs::read(file).with_context(|| format!("read {file}"))?;
+            std::io::stdout().write_all(&bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn fetch_outline(args: &CodeOutlineArgs) -> Result<serde_json::Value> {
     let (server, key, _source) =
         resolve_or_bail(args.server.as_deref(), args.api_key.as_deref())?;
     let payload = serde_json::json!({
         "repo": args.repo,
         "path": args.path,
     });
-    let resp = post_json_simple(&server, "/api/code-file-outline", &key, &payload)?;
-    println!("{}", serde_json::to_string(&resp)?);
-    Ok(())
+    post_json_simple(&server, "/api/code-file-outline", &key, &payload)
 }
 
 pub fn cmd_code_find_duplicates(args: CodeFindDuplicatesArgs) -> Result<()> {

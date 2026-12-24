@@ -20,7 +20,7 @@ let activeTab = 'overview';
 let data = {};               // latest SSE payload
 let lastUpdateTs = 0;        // wall-clock of last SSE message (for "updated Ns ago")
 let es = null;               // the single EventSource
-let health = null;           // latest GET /health JSON (polled; no auth needed)
+let health = null;           // latest health JSON (polled, see pollHealth)
 const HEALTH_POLL_MS = 30000;
 
 /** Register a tab module (called from app.js for each tab). */
@@ -406,7 +406,8 @@ function reconnect() {
 }
 
 // ── /health polling (version · commit in the header, Server card on Overview) ─
-// GET /health needs no auth and is cheap; it is polled every HEALTH_POLL_MS
+// /dashboard/api/health is the full /health detail behind the dashboard's own
+// sign-in; the public /health (version only) is the fallback. Polled every HEALTH_POLL_MS
 // independently of the SSE payload so the header shows the running version
 // even before the first SSE push (and keeps the last snapshot on failure).
 
@@ -419,9 +420,16 @@ function renderServerVersion(h) {
   sv.setAttribute('title', 'Server ' + (v || '?') + (c ? ' · commit ' + c : '') + ' (from /health)');
 }
 
+function getHealth(url) {
+  return fetch(url, { cache: 'no-store' }).then(function (r) {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  });
+}
+
 function pollHealth() {
-  fetch('/health', { cache: 'no-store' })
-    .then(function (r) { return r.ok ? r.json() : null; })
+  getHealth('/dashboard/api/health')
+    .catch(function () { return getHealth('/health'); })
     .then(function (h) {
       if (!h || typeof h !== 'object') return;
       health = h;

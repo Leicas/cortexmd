@@ -2,7 +2,7 @@ import { readNote, writeNote } from './vault.js';
 import { parseFrontmatter, stringifyFrontmatter } from './frontmatter.js';
 import { categorizeMemory as _categorizeMemory, MEMORY_CATEGORIES } from './categorize.js';
 import type { MemoryCategory as _MemoryCategory } from './categorize.js';
-import { isEmbeddingsReady, embedText } from './embeddings.js';
+import { isEmbeddingsReady, embedText, leadVector } from './embeddings.js';
 import { getDocMeta, bestPassage, chunkSnippet, hybridSearch } from './search.js';
 import { logger } from './logger.js';
 import type { SearchResult, SearchOptions } from './search.js';
@@ -318,7 +318,8 @@ export async function detectMemoryConflicts(
     }
     if (candidates.length === 0) return [];
 
-    const newEmbed = await embedText(newBody.slice(0, 1024));
+    // Same text as the duplicate check that runs just before in memory_store.
+    const newEmbed = await embedText(newBody.slice(0, 1024).trim(), { cache: true });
     const newTokens = contentTokens(newBody);
 
     const scored: MemoryConflict[] = [];
@@ -326,7 +327,9 @@ export async function detectMemoryConflicts(
       try {
         const cText = (cand.title + ' ' + cand.content).slice(0, 1024).trim();
         if (!cText) continue;
-        const cEmbed = await embedText(cText);
+        // The index already holds this vector; embedding up to 50 candidates
+        // one by one took seconds on a CPU-only host.
+        const cEmbed = leadVector(cand.path) ?? await embedText(cText);
         const score = cosineSim(newEmbed, cEmbed);
         if (score < 0.65) continue;
 
@@ -854,32 +857,68 @@ export interface RecallEvidence {
   lexical: number;
   /** Best cosine similarity among the candidates (0 when no semantic arm). */
   similarity: number;
+  /** Best per-hit confidence (see {@link recallConfidence}); 0 when unknown. */
+  confidence: number;
   /** 'none' → below the floor (abstain); 'low' → weak, flag it; 'ok'. */
   level: 'none' | 'low' | 'ok';
 }
 
+type EvidenceFields = Pick<SearchResult, 'lexicalEvidence' | 'semanticSim'>;
+
+/** True when the semantic arm contributed to this candidate list. */
+export function hasSemanticEvidence(results: ReadonlyArray<EvidenceFields>): boolean {
+  return results.some((r) => typeof r.semanticSim === 'number');
+}
+
 /**
- * Minimum-evidence assessment over a candidate list. Rank-relative scores
- * cannot tell "the best of a bad lot" from a real match, so this uses the two
- * ABSOLUTE signals the arms expose: the best hit's BM25 per unit of query IDF
- * mass, and the best cosine similarity. A query is unanswerable when BOTH are
- * under their floor. Lists without evidence fields (legacy callers, tests) are
- * always 'ok'.
+ * Absolute confidence that one hit really is about the query (≈1 = solid),
+ * from the two signals that do not saturate for the best of a bad lot: BM25
+ * per unit of query IDF mass and cosine similarity. They ADD: a decent keyword
+ * match and a decent similarity together are as good as a strong one alone.
+ * Undefined when the hit carries neither (legacy callers, graph-only hits of a
+ * list without evidence).
  */
-export function assessRecallEvidence(results: ReadonlyArray<Pick<SearchResult, 'lexicalEvidence' | 'semanticSim'>>): RecallEvidence {
+export function recallConfidence(r: EvidenceFields, semanticArm: boolean): number | undefined {
+  if (typeof r.lexicalEvidence !== 'number' && typeof r.semanticSim !== 'number') return undefined;
+  const lexical = r.lexicalEvidence ?? 0;
+  if (!semanticArm) return lexical / config.recallConfidenceLexicalOnlyScale;
+  return lexical / config.recallConfidenceLexicalScale + (r.semanticSim ?? 0) / config.recallConfidenceSemanticScale;
+}
+
+/**
+ * Keep only the hits whose own confidence reaches `min` (prompt hook: context
+ * nobody asked for must earn its place). Hits without evidence fields are
+ * dropped when the rest of the list has some, kept otherwise.
+ */
+export function filterByConfidence<T extends EvidenceFields>(results: ReadonlyArray<T>, min: number): T[] {
+  if (!config.recallMinEvidence) return [...results];
+  const semantic = hasSemanticEvidence(results);
+  const conf = results.map((r) => recallConfidence(r, semantic));
+  if (conf.every((c) => c === undefined)) return [...results];
+  return results.filter((_, i) => (conf[i] ?? 0) >= min);
+}
+
+/**
+ * Minimum-evidence assessment over a candidate list: 'none' when even the best
+ * hit is under config.recallMinConfidence (the query is unanswerable), 'low'
+ * under config.recallLowConfidence. Lists without evidence fields (legacy
+ * callers, tests) are always 'ok'.
+ */
+export function assessRecallEvidence(results: ReadonlyArray<EvidenceFields>): RecallEvidence {
   let lexical = 0;
   let similarity = 0;
+  let confidence = 0;
   let known = false;
+  const semantic = hasSemanticEvidence(results);
   for (const r of results) {
+    confidence = Math.max(confidence, recallConfidence(r, semantic) ?? 0);
     if (typeof r.lexicalEvidence === 'number') { known = true; if (r.lexicalEvidence > lexical) lexical = r.lexicalEvidence; }
     if (typeof r.semanticSim === 'number') { known = true; if (r.semanticSim > similarity) similarity = r.semanticSim; }
   }
-  if (!known) return { lexical, similarity, level: 'ok' };
-  const weakSim = similarity < config.recallMinSimilarity;
-  const level = weakSim && lexical < config.recallMinLexicalEvidence
-    ? 'none'
-    : weakSim && lexical < config.recallLowConfidenceEvidence ? 'low' : 'ok';
-  return { lexical, similarity, level };
+  if (!known) return { lexical, similarity, confidence, level: 'ok' };
+  const level = confidence < config.recallMinConfidence ? 'none'
+    : confidence < config.recallLowConfidence ? 'low' : 'ok';
+  return { lexical, similarity, confidence, level };
 }
 
 /**

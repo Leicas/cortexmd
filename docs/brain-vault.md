@@ -159,6 +159,7 @@ node packages/server/scripts/vault-hygiene.mjs restore --backup /safe/place/vaul
 
 | Sub-command | What it plans |
 |---|---|
+| `frontmatter` | frontmatter that is not valid YAML → rewritten from its salvaged properties, only when no word is lost; the others are listed as `needs-manual-fix` |
 | `hook-echoes` | archive auto-captures matching the echo filter above |
 | `junk-projects` | dream-made `Projects/` notes no diary vouches for → merge into the same-named entity note, or archive; curated notes are only reported |
 | `digests` | `Memories/consolidated/*` → `type: digest`, low, cold, heat 0; source `[[links]]` → `consolidated_from` |

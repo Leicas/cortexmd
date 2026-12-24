@@ -1,44 +1,52 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { hybridSearch } from '../lib/search.js';
+import { hybridSearch, type SearchResult } from '../lib/search.js';
 import { readNote } from '../lib/vault.js';
-import { parseFrontmatter } from '../lib/frontmatter.js';
+import { parseFrontmatterLenient } from '../lib/frontmatter.js';
 import { wrapToolHandler } from '../lib/tool-wrapper.js';
 import { sanitizeQuery, sanitizePath, validateDateString } from '../lib/sanitize.js';
 import { recordSearchQuery, recordSearchScoreBreakdown, recordSearchTypeBreakdown, recordArmBreakdown } from '../lib/metrics.js';
 
 const IMPORTANCE_ORDER = ['low', 'medium', 'high', 'critical'];
 
+/** Hits past the tenth are paid for and almost never read. */
+const DEFAULT_LIMIT = 10;
+
+/** What an agent needs from a hit. Per-arm scores live in the dashboard's Recall Lab. */
+function compactHit(r: SearchResult): { path: string; title?: string; snippet: string; score: number } {
+  const stem = r.path.split('/').pop()?.replace(/\.md$/, '');
+  return { path: r.path, ...(r.title && r.title !== stem ? { title: r.title } : {}), snippet: r.snippet, score: Math.round(r.score * 1000) / 1000 };
+}
+
 export function register(server: McpServer): void {
   server.tool(
     "notes_search",
-    "Search vault notes by query with optional filters (paths, tags, dates, type, category, temperature, importance, collections). Search before creating/updating a note to find existing notes to [[wiki-link]].",
+    "Search all vault notes (memory_recall ranks memories better). Search before writing a note, to update or [[wiki-link]] an existing one.",
     {
-      query: z.string().describe("Search query string"),
-      scopePaths: z.array(z.string()).optional().describe("Limit search to these vault paths"),
-      tags: z.array(z.string()).optional().describe("Filter results by tags"),
-      dateFrom: z.string().optional().describe("Filter results from this date (ISO 8601)"),
-      dateTo: z.string().optional().describe("Filter results up to this date (ISO 8601)"),
-      limit: z.number().optional().describe("Maximum number of results to return"),
-      type: z.string().optional().describe("Filter by frontmatter type field"),
-      category: z.string().optional().describe("Filter by frontmatter category field"),
+      query: z.string(),
+      scopePaths: z.array(z.string()).optional().describe("Only under these paths"),
+      tags: z.array(z.string()).optional(),
+      dateFrom: z.string().optional().describe("YYYY-MM-DD"),
+      dateTo: z.string().optional().describe("YYYY-MM-DD"),
+      limit: z.number().optional().describe("Default 10"),
+      type: z.string().optional().describe("Frontmatter type"),
+      category: z.string().optional().describe("Frontmatter category"),
       temperature: z
         .enum(['hot', 'warm', 'cold'])
-        .optional()
-        .describe("Filter by temperature"),
-      minHeatScore: z.number().optional().describe("Minimum heat_score to include"),
+        .optional(),
+      minHeatScore: z.number().optional(),
       importance: z
         .enum(['low', 'medium', 'high', 'critical'])
         .optional()
-        .describe("Minimum importance level"),
+        .describe("Minimum"),
       excludeArchived: z
         .boolean()
         .optional()
-        .describe("Exclude notes with temperature=cold or type=archive"),
+        .describe("Leave out cold and archived notes"),
       collections: z
         .array(z.string())
         .optional()
-        .describe("Filter by collection names (e.g. 'memories', 'crm', 'daily-notes', 'projects', 'ops', 'archive', 'general')"),
+        .describe("e.g. memories, crm, daily-notes, projects, ops, archive, general"),
     },
     wrapToolHandler("notes_search", async (params) => {
       const query = sanitizeQuery(params.query as string);
@@ -67,8 +75,8 @@ export function register(server: McpServer): void {
 
       // Over-fetch if we need to post-filter by frontmatter
       const requestLimit = needsFrontmatterFilter
-        ? (params.limit as number | undefined ?? 20) * 3
-        : params.limit as number | undefined;
+        ? (params.limit as number | undefined ?? DEFAULT_LIMIT) * 3
+        : params.limit as number | undefined ?? DEFAULT_LIMIT;
 
       const searchStart = Date.now();
       const searchResults = await hybridSearch(query, {
@@ -83,7 +91,7 @@ export function register(server: McpServer): void {
       const searchDurationMs = Date.now() - searchStart;
 
       if (!needsFrontmatterFilter) {
-        const results = searchResults.slice(0, params.limit as number | undefined ?? 20);
+        const results = searchResults.slice(0, params.limit as number | undefined ?? DEFAULT_LIMIT);
         recordSearchQuery(query, results.length, searchDurationMs);
         recordSearchScoreBreakdown(query, results);
         recordSearchTypeBreakdown(results);
@@ -92,20 +100,20 @@ export function register(server: McpServer): void {
           (results.length > 0 ? ` (top: ${results[0].path.split('/').pop()?.replace(/\.md$/, '')})` : '');
         return {
           _detail: detailStr,
-          content: [{ type: "text", text: JSON.stringify({ results }) }],
+          content: [{ type: "text", text: JSON.stringify({ results: results.map(compactHit) }) }],
         };
       }
 
       // Post-filter by frontmatter fields
       const minImportanceIdx = filterImportance ? IMPORTANCE_ORDER.indexOf(filterImportance) : -1;
-      const finalLimit = params.limit as number | undefined ?? 20;
+      const finalLimit = params.limit as number | undefined ?? DEFAULT_LIMIT;
       const filtered: typeof searchResults = [];
 
       for (const result of searchResults) {
         if (filtered.length >= finalLimit) break;
         try {
           const { content } = await readNote(result.path);
-          const { data } = parseFrontmatter(content);
+          const { data } = parseFrontmatterLenient(content);
 
           if (filterType && data.type !== filterType) continue;
           if (filterCategory && data.category !== filterCategory) continue;
@@ -133,7 +141,7 @@ export function register(server: McpServer): void {
         (filtered.length > 0 ? ` (top: ${filtered[0].path.split('/').pop()?.replace(/\.md$/, '')})` : '');
       return {
         _detail: detailStr,
-        content: [{ type: "text", text: JSON.stringify({ results: filtered }) }],
+        content: [{ type: "text", text: JSON.stringify({ results: filtered.map(compactHit) }) }],
       };
     })
   );

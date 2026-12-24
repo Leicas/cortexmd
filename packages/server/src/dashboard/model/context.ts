@@ -10,6 +10,11 @@ import { parseToolProfile, profileToolNames } from '../../lib/tool-profile.js';
 import { currentSurface } from '../../lib/tool-surface.js';
 import { USAGE_WINDOW_DAYS, usageSummary } from '../../lib/tool-usage.js';
 
+/** Called by the cortexmd CLI to sync its index: their replies never reach a model. */
+const CLI_SYNC_TOOLS = new Set([
+  'code_sync_pull', 'code_ingest_repo', 'code_repos_sync', 'code_index_requests_poll', 'code_savings_push',
+]);
+
 export interface ContextToolUse {
   /** Calls in the window. */
   calls: number;
@@ -39,6 +44,7 @@ export interface ContextPayload {
   idle: string[];
   /** Registered and never called since metrics are kept. */
   neverCalled: string[];
+  /** Without the tools only the CLI calls. */
   tools: Record<string, ContextToolUse>;
 }
 
@@ -56,6 +62,7 @@ export function buildContextPayload(toolCalls: Readonly<Record<string, { count: 
 
   const tools: Record<string, ContextToolUse> = {};
   for (const [name, t] of Object.entries(usage.tools)) {
+    if (CLI_SYNC_TOOLS.has(name)) continue;
     tools[name] = { calls: t.calls, invoked: t.invoked, tokens: Math.round(t.outChars / 4) };
   }
   return {

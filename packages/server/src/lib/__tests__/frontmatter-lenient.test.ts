@@ -15,7 +15,7 @@ process.env.ENABLE_EMBEDDINGS = 'false';
 process.env.LOG_LEVEL = 'silent';
 delete process.env.VAULT_RO_PERSO;
 
-const { parseFrontmatter, parseFrontmatterLenient } = await import('../frontmatter.js');
+const { parseFrontmatter, parseFrontmatterLenient, salvageFrontmatter } = await import('../frontmatter.js');
 const { rebuildIndex, getDocMeta, getLastIndexUpdate, getIndexHealth, searchNotes } = await import('../search.js');
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -70,5 +70,22 @@ describe('index with a damaged note', () => {
     await rebuildIndex();
     expect(getLastIndexUpdate()!.updated).toBe(0);
     expect(readFileSync(file, 'utf8')).toBe(DAMAGED);
+  });
+});
+
+describe('salvageFrontmatter on email notes', () => {
+  it('keeps the email properties that follow a spilled text', () => {
+    const block = [
+      'email_id: abc123', 'subject: >-', 'Re: website | fix: menu', "from_email: 'ci@example.com'",
+      'summary_snippet: >-', 'Merge request URL:', 'https: //example.com/mr/1 Branches:', "actionable: 'false'", 'status: new',
+    ].join('\n');
+    expect(salvageFrontmatter(block)).toEqual({
+      email_id: 'abc123',
+      subject: 'Re: website | fix: menu',
+      from_email: 'ci@example.com',
+      summary_snippet: 'Merge request URL: https://example.com/mr/1 Branches:',
+      actionable: 'false',
+      status: 'new',
+    });
   });
 });

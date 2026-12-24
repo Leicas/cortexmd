@@ -47,6 +47,8 @@ const KNOWN_KEYS = new Set([
   'access_count', 'related', 'auto_related', 'entities', 'consolidated_from', 'auto_reconciled', 'contradicts',
   'context', 'agent', 'machine', 'client', 'memory_kind', 'code_refs', 'valid_from', 'valid_to',
   'superseded_by', 'supersedes', 'archived',
+  'email_id', 'gmail_id', 'email_label', 'subject', 'from_email', 'domain', 'match_confidence', 'match_reason',
+  'suggested_entity', 'matched_entity', 'summary_snippet', 'actionable', 'thread',
 ]);
 
 function parseYamlBlock(yaml: string): Record<string, any> | undefined {

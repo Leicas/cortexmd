@@ -201,12 +201,12 @@ describe('(b) userprompt_hook', () => {
   test('the name of a slash command is left out of the query, a path is not', () => {
     resetLog();
     run('userprompt_hook.mjs', { prompt: '/goal make the vault search faster on large repos' });
-    run('userprompt_hook.mjs', { prompt: '/srv/data is full again, where do the logs go?' });
+    run('userprompt_hook.mjs', { prompt: '/opt/data is full again, where do the logs go?' });
     run('userprompt_hook.mjs', { prompt: '/a-very-long-command-name-alone' });
     const rc = stubCalls('recall').map((c) => c.argv.join(' '));
     assert.equal(rc.length, 2);
     assert.ok(!rc[0].includes('/goal') && rc[0].includes('make the vault search faster'));
-    assert.ok(rc[1].includes('/srv/data'));
+    assert.ok(rc[1].includes('/opt/data'));
   });
   test('<private> content never reaches the query or the store', () => {
     resetLog();
